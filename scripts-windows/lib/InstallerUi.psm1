@@ -160,4 +160,26 @@ function New-StartupShortcut {
     $lnk
 }
 
+function Get-WallpaperSourceInfo {
+    # Where the installer takes wallpapers from: .\wallpapers if it exists, else the bundled
+    # wallpapersDefaultInstall\windows. Valid only in the layout sfw\<aspect-ratio>\... (ratio folders named like 16-9).
+    # Path = the source if valid else $null; Candidate = what was looked at; UsingDefault = it is the bundled one.
+    param([Parameter(Mandatory)][string]$Repo)
+    $candidate = $null; $usingDefault = $false
+    $defaultWin = Join-Path $Repo 'wallpapersDefaultInstall\windows'
+    if (Test-Path -LiteralPath (Join-Path $Repo 'wallpapers')) { $candidate = Join-Path $Repo 'wallpapers' }
+    elseif (Test-Path -LiteralPath $defaultWin) { $candidate = $defaultWin; $usingDefault = $true }
+    $ratios = @()
+    if ($candidate) {
+        $ratios = @(Get-ChildItem -LiteralPath (Join-Path $candidate 'sfw') -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^\d+-\d+$' } | ForEach-Object { $_.Name })
+    }
+    $valid = $ratios.Count -gt 0
+    [pscustomobject]@{
+        Path = $(if ($valid) { $candidate } else { $null })
+        Candidate = $candidate; UsingDefault = $usingDefault; Ratios = $ratios
+        HasNsfw = [bool]($valid -and (Test-Path -LiteralPath (Join-Path $candidate 'nsfw')))
+    }
+}
+
 Export-ModuleMember -Function *-*

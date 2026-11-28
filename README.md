@@ -32,6 +32,12 @@ Install - from the repo root (works from `powershell.exe` too: the installer re-
 ```
 powershell.exe -ExecutionPolicy Bypass -File .\install-Windows.ps1
 ```
+### Graphical installer
+Prefer a window over the terminal questions? Double-click `Install-Windows-GUI.cmd` (or run `Install-Windows-GUI.ps1`). If PowerShell 7 is missing it offers to install it with winget first (a normal Windows permission prompt, no terminal needed), then opens a wizard: what was found on your PC, the wallpaper source and aspect ratios (pre-ticked to match your connected monitors), which programs to install, and the extras (cache, shortcuts, OpenRGB task). It then runs the same `install-Windows.ps1` in a hidden PowerShell and answers its questions for you; anything it did not expect shows up as a dialog.
+
+The terminal installer is unchanged. Its questions can also be answered in advance with `WC_ANSWER_<KEY>` environment variables (`RUST`, `MATUGEN`, `FILEPILOT`, `AUTOHOTKEY`, `PYTHON`, `PYVENV`, `SYNC_WALLPAPERS`, `NSFW`, `BUILD_CACHE`, `CACHE_WATCHER` = `y` or `n`; see the notes in `install-Windows.ps1`); unset ones are asked as usual.
+
+### Terminal installer
 The installer asks which aspect ratios to install (arrow keys + space; the ratios of your connected monitors and your previous choice are pre-ticked); skip the question with `-AspectRatios 16-9,21-9` or `-AllAspectRatios`. Folders already on disk are never deleted. `-Yes` answers yes to the dependency prompts, `-NonInteractive` only reports what is missing. Wallpapers are taken from a `wallpapers` folder next to the installer, or - like on Linux - from the bundled `wallpapersDefaultInstall/windows` if there is none (it needs the same `sfw/<aspect-ratio>/...` layout as the Linux one). Everything lands in `%LOCALAPPDATA%\WallpaperChanger`; re-running updates the scripts and keeps `config.json` and the caches. Wallpapers go in `%USERPROFILE%\Pictures\wallpapers\<aspect-ratio>\` (16-9, 21-9, ...), same layout as on Linux.
 
 # Usage on Windows

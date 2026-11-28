@@ -25,6 +25,11 @@
                                Also register the elevated OpenRGB server task (one UAC prompt).
 .PARAMETER Yes                 Answer yes to the dependency prompts (matugen / Rust / File Pilot installs).
 .PARAMETER NonInteractive      Ask nothing and install nothing; only report what is missing.
+
+.NOTES
+  Every question can be answered in advance with an environment variable WC_ANSWER_<KEY>=y|n, which is how
+  Install-Windows-GUI.ps1 drives this script: RUST, MATUGEN, FILEPILOT, AUTOHOTKEY, PYTHON, PYVENV (dependencies),
+  SYNC_WALLPAPERS, NSFW, BUILD_CACHE, CACHE_WATCHER. Unset ones are asked as usual.
 #>
 [CmdletBinding()]
 param(
@@ -110,6 +115,7 @@ Import-Module (Join-Path $InstallDir 'lib\WallpaperChanger.Common.psm1') -Force 
 Import-Module (Join-Path $InstallDir 'lib\Matugen.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $InstallDir 'lib\Dependencies.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $InstallDir 'lib\InstallerUi.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $InstallDir 'lib\Monitors.psm1') -Force -DisableNameChecking
 $paths = Get-WcPaths
 if (-not (Test-Path -LiteralPath $paths.Config)) {
     Write-WcFile -Path $paths.Config -Content ([ordered]@{ wallpaperDir = $WallpaperDir; refreshMode = 'Full' } | ConvertTo-Json)
@@ -145,42 +151,25 @@ $null = Install-PythonEnv -Yes:$Yes -NonInteractive:$NonInteractive
 # Source: .\wallpapers if you have one, otherwise the bundled Windows defaults in
 # wallpapersDefaultInstall\windows (the Linux installer does the same with
 # wallpapersDefaultInstall/linux).
-$wallSrc = $null
-$defaultWin = Join-Path $repo 'wallpapersDefaultInstall\windows'
-if (Test-Path -LiteralPath (Join-Path $repo 'wallpapers')) { $wallSrc = Join-Path $repo 'wallpapers' }
-elseif (Test-Path -LiteralPath $defaultWin) {
-    $wallSrc = $defaultWin
-    if (-not $SkipWallpapers) { Write-Warn 'No .\wallpapers folder found - using the bundled wallpapersDefaultInstall\windows instead.' }
-}
-if ($wallSrc -and -not (@(Get-ChildItem -LiteralPath (Join-Path $wallSrc 'sfw') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+-\d+$' }).Count -gt 0)) {
-    if (-not $SkipWallpapers) { Write-Warn "$wallSrc is not in the expected layout yet (sfw\<aspect-ratio>\<series>\<files>). Put your wallpapers in .\wallpapers, or directly into $WallpaperDir\<aspect-ratio>\." }
-    $wallSrc = $null
-}
+$srcInfo = Get-WallpaperSourceInfo -Repo $repo
+$wallSrc = $srcInfo.Path
+if ($srcInfo.UsingDefault -and -not $SkipWallpapers) { Write-Warn 'No .\wallpapers folder found - using the bundled wallpapersDefaultInstall\windows instead.' }
+if ($srcInfo.Candidate -and -not $wallSrc -and -not $SkipWallpapers) { Write-Warn "$($srcInfo.Candidate) is not in the expected layout yet (sfw\<aspect-ratio>\<series>\<files>). Put your wallpapers in .\wallpapers, or directly into $WallpaperDir\<aspect-ratio>\." }
 if ($wallSrc -and -not $SkipWallpapers -and -not $NonInteractive) {
     # -Yes deliberately does not cover this one: the sync deletes files.
-    $answer = Read-Host "Sync this repo's wallpapers into ${WallpaperDir}? Existing SFW files not in the repo are removed from the ratio folders you pick (y/n)"
-    if ($answer -eq 'y') {
+    if (Confirm-Choice "Sync this repo's wallpapers into ${WallpaperDir}? Existing SFW files not in the repo are removed from the ratio folders you pick" -Key SYNC_WALLPAPERS) {
         $sfwRoot = Join-Path $wallSrc 'sfw'
         $nsfwRoot = Join-Path $wallSrc 'nsfw'
         $available = @(Get-ChildItem -LiteralPath $sfwRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
         if ($available.Count -eq 0) { Write-Warn "No aspect-ratio folders found in $sfwRoot." }
         else {
             $withNsfw = [bool]$IncludeNsfw
-            if (-not $withNsfw -and (Test-Path -LiteralPath $nsfwRoot)) { $withNsfw = (Read-Host 'Also copy the NSFW wallpapers? (y/N)') -match '^(y|yes)$' }
+            if (-not $withNsfw -and (Test-Path -LiteralPath $nsfwRoot)) { $withNsfw = Confirm-Choice 'Also copy the NSFW wallpapers?' -Key NSFW }
 
-            $suggested = @($cfg.aspectRatios | Where-Object { $_ })              # previous choice
-            $detected = @()
-            try {
-                Import-Module (Join-Path $InstallDir 'lib\Monitors.psm1') -Force -DisableNameChecking
-                foreach ($m in (Get-WcMonitors)) {
-                    $r = Get-AspectFolder -Width $m.Width -Height $m.Height -Folders $available
-                    if ($r) { $suggested += $r; $detected += ('{0}x{1} -> {2}' -f $m.Width, $m.Height, $r) }
-                }
-            }
-            catch { }                                                          # no monitor info: fall back to the previous choice / all
-            if ($detected.Count -gt 0) { Write-Host ("Connected displays: {0} (these ratios are pre-ticked)" -f ($detected -join ', ')) }
+            $sugg = Get-SuggestedAspectRatios -Available $available -Previous @($cfg.aspectRatios)    # connected monitors + previous choice
+            if ($sugg.Detected.Count -gt 0) { Write-Host ("Connected displays: {0} (these ratios are pre-ticked)" -f ($sugg.Detected -join ', ')) }
             $requested = @($AspectRatios | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ })
-            $chosen = @(Select-AspectRatios -Available $available -Requested $requested -All:$AllAspectRatios -Suggested @($suggested | Select-Object -Unique))
+            $chosen = @(Select-AspectRatios -Available $available -Requested $requested -All:$AllAspectRatios -Suggested $sugg.Suggested)
             Set-WcConfigValue -Name aspectRatios -Value $chosen
 
             foreach ($ratio in $chosen) {
@@ -205,10 +194,10 @@ if ($wallSrc -and -not $SkipWallpapers -and -not $NonInteractive) {
 $haveWalls = (Test-Path -LiteralPath $WallpaperDir) -and (@(Get-ChildItem -LiteralPath $WallpaperDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+-\d+$' }).Count -gt 0)
 if ($haveWalls -and -not $NoCache) {
     $cacheScript = Join-Path $InstallDir 'Build-WallpaperCache.ps1'
-    $buildNow = $BuildCache -or (Confirm-Choice 'Pre-generate wallpaper thumbnails and accent colors now? (one-time, a few minutes for a big library; the picker opens instantly afterwards)' -Yes:$Yes -NonInteractive:$NonInteractive)
+    $buildNow = $BuildCache -or (Confirm-Choice 'Pre-generate wallpaper thumbnails and accent colors now? (one-time, a few minutes for a big library; the picker opens instantly afterwards)' -Key BUILD_CACHE -Yes:$Yes -NonInteractive:$NonInteractive)
     if ($buildNow) { & $cacheScript }
     # A resident background process is opt-in: -Yes does not cover it.
-    $watch = $CacheWatcher -or (Confirm-Choice 'Keep them up to date automatically? (a small hidden PowerShell process started at login, idle until the wallpaper folder changes)' -NonInteractive:$NonInteractive)
+    $watch = $CacheWatcher -or (Confirm-Choice 'Keep them up to date automatically? (a small hidden PowerShell process started at login, idle until the wallpaper folder changes)' -Key CACHE_WATCHER -NonInteractive:$NonInteractive)
     if ($watch) {
         $pwshExe = (Get-Process -Id $PID).Path
         $null = New-StartupShortcut -Name 'WallpaperChanger Cache Watcher' -Target $pwshExe -Hidden -WorkingDirectory $InstallDir `

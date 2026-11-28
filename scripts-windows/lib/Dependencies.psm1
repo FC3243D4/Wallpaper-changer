@@ -14,13 +14,23 @@
 #
 # Every function takes -Yes (answer yes to the install question) and
 # -NonInteractive (never ask, never install - just report what is missing).
+# Each question can also be answered in advance with WC_ANSWER_<KEY>=y|n (see Confirm-Choice):
+# RUST, MATUGEN, FILEPILOT, AUTOHOTKEY, PYTHON, PYVENV.
 
 Set-StrictMode -Version Latest
 Import-Module (Join-Path $PSScriptRoot 'WallpaperChanger.Common.psm1') -DisableNameChecking
 
 function Confirm-Choice {
     # Default answer is No. -Yes forces Yes, -NonInteractive forces No.
-    param([Parameter(Mandatory)][string]$Question, [switch]$Yes, [switch]$NonInteractive)
+    # -Key lets a front-end (Install-Windows-GUI.ps1) answer in advance: if the environment variable
+    # WC_ANSWER_<Key> is set to y/yes or n/no that is the answer and nothing is asked. It is the
+    # most specific instruction, so it also wins over -Yes (e.g. "-Yes, but not File Pilot").
+    param([Parameter(Mandatory)][string]$Question, [switch]$Yes, [switch]$NonInteractive, [string]$Key)
+    if ($Key) {
+        $preset = [Environment]::GetEnvironmentVariable("WC_ANSWER_$Key")
+        if ($preset -match '^(y|yes)$') { Write-Host "$Question -> yes (preset)"; return $true }
+        if ($preset -match '^(n|no)$') { Write-Host "$Question -> no (preset)"; return $false }
+    }
     if ($Yes) { return $true }
     if ($NonInteractive) { return $false }
     (Read-Host "$Question (y/N)") -match '^(y|yes)$'
@@ -55,7 +65,7 @@ function Install-Matugen {
     $cargo = Find-Cargo
     if (-not $cargo) {
         $winget = Get-Command 'winget' -ErrorAction SilentlyContinue
-        if ($winget -and (Confirm-Choice 'Rust (cargo) is missing. Install it with winget (Rustlang.Rustup; its installer may offer to add the Visual Studio C++ Build Tools, which it needs)?' -Yes:$Yes -NonInteractive:$NonInteractive)) {
+        if ($winget -and (Confirm-Choice 'Rust (cargo) is missing. Install it with winget (Rustlang.Rustup; its installer may offer to add the Visual Studio C++ Build Tools, which it needs)?' -Key RUST -Yes:$Yes -NonInteractive:$NonInteractive)) {
             & $winget.Source install --id Rustlang.Rustup --exact --accept-package-agreements --accept-source-agreements
             $cargo = Find-Cargo
             if (-not $cargo) { Write-Warning 'Rust is not available yet. Finish the rustup setup, then re-run this installer.' }
@@ -66,7 +76,7 @@ function Install-Matugen {
         return $null
     }
 
-    if (Confirm-Choice "Build and install matugen now with '$cargo install matugen --locked'?" -Yes:$Yes -NonInteractive:$NonInteractive) {
+    if (Confirm-Choice "Build and install matugen now with '$cargo install matugen --locked'?" -Key MATUGEN -Yes:$Yes -NonInteractive:$NonInteractive) {
         & $cargo install matugen --locked
         if ($LASTEXITCODE -ne 0) {
             Write-Warning "cargo install matugen failed (exit $LASTEXITCODE). The most common cause is a missing C++ linker: install the Visual Studio Build Tools ('Desktop development with C++') and retry."
@@ -81,12 +91,15 @@ function Install-Matugen {
     $found
 }
 
+function Test-FilePilotInstalled {
+    (Test-Path -LiteralPath (Join-Path $env:APPDATA 'Voidstar\FilePilot')) -or (Test-WingetPackage -Id 'Voidstar.FilePilot')
+}
+
 function Install-FilePilot {
     # Optional. Returns $true if File Pilot is present afterwards.
     param([switch]$Yes, [switch]$NonInteractive)
 
-    $configDir = Join-Path $env:APPDATA 'Voidstar\FilePilot'
-    if ((Test-Path -LiteralPath $configDir) -or (Test-WingetPackage -Id 'Voidstar.FilePilot')) {
+    if (Test-FilePilotInstalled) {
         Write-Host 'File Pilot: installed' -ForegroundColor Green
         return $true
     }
@@ -94,7 +107,7 @@ function Install-FilePilot {
     $winget = Get-Command 'winget' -ErrorAction SilentlyContinue
     Write-Host 'Optional: File Pilot (https://filepilot.tech) is a fast third-party file manager. It is proprietary software, free during its beta and planned to become a paid license. Wallpaper-changer works without it.'
     if (-not $winget) { Write-Host '  winget is not available; download it from https://filepilot.tech/download if you want it.'; return $false }
-    if (-not (Confirm-Choice 'Install File Pilot with winget (Voidstar.FilePilot)?' -Yes:$Yes -NonInteractive:$NonInteractive)) { return $false }
+    if (-not (Confirm-Choice 'Install File Pilot with winget (Voidstar.FilePilot)?' -Key FILEPILOT -Yes:$Yes -NonInteractive:$NonInteractive)) { return $false }
 
     & $winget.Source install --id Voidstar.FilePilot --exact --accept-package-agreements --accept-source-agreements
     if ($LASTEXITCODE -ne 0) {
@@ -126,7 +139,7 @@ function Install-AutoHotkey {
     $winget = Get-Command 'winget' -ErrorAction SilentlyContinue
     Write-Host 'Optional: AutoHotkey v2 provides the keyboard shortcuts (Win+Shift+W, Win+W, ...).'
     if (-not $winget) { Write-Host '  winget is not available; get AutoHotkey v2 from https://www.autohotkey.com/download/'; return $null }
-    if (-not (Confirm-Choice 'Install AutoHotkey v2 with winget (AutoHotkey.AutoHotkey)?' -Yes:$Yes -NonInteractive:$NonInteractive)) { return $null }
+    if (-not (Confirm-Choice 'Install AutoHotkey v2 with winget (AutoHotkey.AutoHotkey)?' -Key AUTOHOTKEY -Yes:$Yes -NonInteractive:$NonInteractive)) { return $null }
 
     & $winget.Source install --id AutoHotkey.AutoHotkey --exact --accept-package-agreements --accept-source-agreements
     $found = Find-AutoHotkey
@@ -159,7 +172,7 @@ function Install-PythonEnv {
     if (-not $base) {
         Write-Host 'No usable Python 3.9+ was found (the Microsoft Store python.exe stub does not count). It is needed for the wallpaper picker and thumbnails.' -ForegroundColor Yellow
         $winget = Get-Command 'winget' -ErrorAction SilentlyContinue
-        if ($winget -and (Confirm-Choice 'Install Python 3.13 with winget (Python.Python.3.13, per-user, added to PATH)?' -Yes:$Yes -NonInteractive:$NonInteractive)) {
+        if ($winget -and (Confirm-Choice 'Install Python 3.13 with winget (Python.Python.3.13, per-user, added to PATH)?' -Key PYTHON -Yes:$Yes -NonInteractive:$NonInteractive)) {
             & $winget.Source install --id Python.Python.3.13 --exact --scope user --accept-package-agreements --accept-source-agreements
             $base = Find-Python          # also looks in %LOCALAPPDATA%\Programs\Python, so a fresh install is found before PATH refreshes
             if (-not $base) { Write-Warning 'Python was installed but could not be located yet. Open a new terminal and re-run this installer.' }
@@ -171,7 +184,7 @@ function Install-PythonEnv {
     }
 
     $venv = Join-Path (Get-WcPaths).Root 'venv'
-    if (-not (Confirm-Choice "Create a private Python environment in $venv and install PyQt6 into it (a download of roughly 100 MB; nothing is changed in your system Python)?" -Yes:$Yes -NonInteractive:$NonInteractive)) {
+    if (-not (Confirm-Choice "Create a private Python environment in $venv and install PyQt6 into it (a download of roughly 100 MB; nothing is changed in your system Python)?" -Key PYVENV -Yes:$Yes -NonInteractive:$NonInteractive)) {
         Write-Host '  Skipped. The picker (Win+W) and thumbnails need it: python -m pip install PyQt6' -ForegroundColor Yellow
         return $null
     }

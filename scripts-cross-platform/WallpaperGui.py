@@ -745,6 +745,11 @@ class PreviewLabel(QLabel):
 class GridView(QListView):
     zoomRequested = pyqtSignal(int)     # +1 / -1
     spacePressed = pyqtSignal()
+    viewportResized = pyqtSignal()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewportResized.emit()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -1171,6 +1176,7 @@ class WallpaperApp(QMainWindow):
         self.grid_widget.doubleClicked.connect(lambda _idx: self.apply_wallpaper())
         self.grid_widget.zoomRequested.connect(self.on_zoom_requested)
         self.grid_widget.spacePressed.connect(self.toggle_quick_look)
+        self.grid_widget.viewportResized.connect(self.update_grid_layout)
         grid_layout.addWidget(self.grid_widget)
         content_splitter.addWidget(grid_container)
 
@@ -1507,16 +1513,17 @@ class WallpaperApp(QMainWindow):
         return 16 / 9   # not cached: retry once pictures exist
 
     def update_grid_layout(self):
-        viewport_width = self.grid_widget.viewport().width()
+        view = self.grid_widget
+        # Always reserve the scrollbar's width, so the layout doesn't flip-flop
+        # when the scrollbar appears or disappears.
+        viewport_width = (view.width() - 2 * view.frameWidth()
+                          - view.verticalScrollBar().sizeHint().width() - 1)
         if viewport_width <= 0:
             return
 
         aspect_ratio = self._get_aspect_ratio()
-        min_thumb_width = self.thumb_width
-        spacing = 12
-
-        cols = max(1, viewport_width // (min_thumb_width + spacing))
-        item_width = max(min_thumb_width, (viewport_width - (cols * spacing)) // cols)
+        cols = max(1, viewport_width // self.thumb_width)
+        item_width = viewport_width // cols      # cells tile the full width
         item_height = int(item_width / aspect_ratio)
 
         # setIconSize/setGridSize force a relayout: skip when nothing changed

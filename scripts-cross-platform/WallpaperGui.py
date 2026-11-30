@@ -460,9 +460,12 @@ class WallpaperScannerWorker(QThread):
         conn = sqlite3.connect(self.db_path)
         try:
             ensure_schema(conn)
-            db_records = dict(conn.execute(
-                "SELECT path, mtime FROM wallpapers WHERE substr(path, 1, ?) = ?",
-                (len(prefix), prefix)))
+            db_records = {
+                path: (mtime, series)
+                for path, mtime, series in conn.execute(
+                    "SELECT path, mtime, series FROM wallpapers WHERE substr(path, 1, ?) = ?",
+                    (len(prefix), prefix))
+            }
 
             disk_paths = set()
             batch_data = []
@@ -470,7 +473,7 @@ class WallpaperScannerWorker(QThread):
             for series, f, full_path, mtime in self._iter_images():
                 disk_paths.add(full_path)
 
-                if db_records.get(full_path) == mtime:
+                if db_records.get(full_path) == (mtime, series):
                     continue
 
                 is_nsfw, characters = parse_wallpaper_name(f)

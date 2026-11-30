@@ -62,7 +62,8 @@ except ImportError as _qt_error:
 
 from PyQt6.QtCore import (
     Qt, QSize, QLoggingCategory, QTimer, QThread, QThreadPool, QRunnable,
-    QObject, QAbstractListModel, QModelIndex, QSettings, pyqtSignal, pyqtSlot
+    QObject, QAbstractListModel, QModelIndex, QSettings, pyqtSignal, pyqtSlot,
+    QPropertyAnimation, QEasingCurve
 )
 from PyQt6.QtGui import (
     QPixmap, QIcon, QImage, QImageReader, QKeySequence, QShortcut,
@@ -747,6 +748,17 @@ class GridView(QListView):
     spacePressed = pyqtSignal()
     viewportResized = pyqtSignal()
 
+    WHEEL_STEP_PX = 120     # pixels per wheel notch; raise for faster scrolling
+    SCROLL_MS = 180         # animation length; lower = snappier
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(40)      # arrow-key / scrollbar-arrow step
+        self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
+        self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scroll_target = None
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.viewportResized.emit()
@@ -756,7 +768,34 @@ class GridView(QListView):
             self.zoomRequested.emit(1 if event.angleDelta().y() > 0 else -1)
             event.accept()
             return
-        super().wheelEvent(event)
+
+        bar = self.verticalScrollBar()
+        phase = event.phase()
+        touchpad = phase in (Qt.ScrollPhase.ScrollBegin, Qt.ScrollPhase.ScrollUpdate,
+                             Qt.ScrollPhase.ScrollEnd, Qt.ScrollPhase.ScrollMomentum)
+        # print("wheel", phase, event.pixelDelta(), event.angleDelta())   # debug
+        if touchpad or bar.maximum() == 0:
+            super().wheelEvent(event)       # touchpads are already smooth
+            return
+
+        dy = event.angleDelta().y()
+        if dy == 0:
+            dy = event.pixelDelta().y()     # fallback; treated as roughly one notch per 120 px
+        notches = dy / 120.0
+
+        base = self._scroll_target if (
+            self._scroll_target is not None
+            and self._scroll_anim.state() == QPropertyAnimation.State.Running
+        ) else bar.value()
+        target = int(max(bar.minimum(), min(bar.maximum(), base - notches * self.WHEEL_STEP_PX)))
+        self._scroll_target = target
+
+        self._scroll_anim.stop()
+        self._scroll_anim.setDuration(self.SCROLL_MS)
+        self._scroll_anim.setStartValue(bar.value())
+        self._scroll_anim.setEndValue(target)
+        self._scroll_anim.start()
+        event.accept()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Space:

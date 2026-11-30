@@ -399,6 +399,155 @@ function New-Text {
     if ($Color) { $p.ForeColor = $Color }
     New-Ctl 'Label' $p
 }
+
+function New-SysColor { param([string]$Name) [System.Drawing.Color]::FromName($Name) }
+function Refresh-Ctl { param($Ctl) $Ctl.Invalidate() }
+function Clear-Children { param($Parent) $Parent.Controls.Clear() }
+function Set-HandCursor { param($Ctl) $Ctl.Cursor = [System.Windows.Forms.Cursors]::Hand }
+function Enable-DoubleBuffer {
+    param($Ctl)
+    try { $Ctl.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($Ctl, $true) } catch { }
+}
+function Set-FlatInvisible {
+    # A button-style CheckBox whose own look is invisible (same colour everywhere): the Paint handler draws it all.
+    param($Ctl, [string]$Color)
+    $c = [System.Drawing.Color]::FromName($Color)
+    $Ctl.FlatAppearance.BorderSize = 0
+    $Ctl.FlatAppearance.CheckedBackColor = $c
+    $Ctl.FlatAppearance.MouseOverBackColor = $c
+    $Ctl.FlatAppearance.MouseDownBackColor = $c
+    $Ctl.BackColor = $c
+}
+function Set-AntiAlias { param($E) $E.Graphics.SmoothingMode = 'AntiAlias' }
+function Draw-RoundRect {
+    # Fill and/or outline a rounded rectangle. Colours are names ('Highlight', 'Window', 'White', ...).
+    param($E, [string]$Fill, [string]$Border, [double]$BorderWidth, [double]$X, [double]$Y, [double]$W, [double]$H, [double]$R)
+    $g = $E.Graphics
+    $d = [single]([Math]::Max(1, [Math]::Min($R * 2, [Math]::Min($W, $H))))
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    try {
+        $path.AddArc([single]$X, [single]$Y, $d, $d, 180, 90)
+        $path.AddArc([single]($X + $W - $d), [single]$Y, $d, $d, 270, 90)
+        $path.AddArc([single]($X + $W - $d), [single]($Y + $H - $d), $d, $d, 0, 90)
+        $path.AddArc([single]$X, [single]($Y + $H - $d), $d, $d, 90, 90)
+        $path.CloseFigure()
+        if ($Fill) {
+            $brush = New-Object System.Drawing.SolidBrush -ArgumentList ([System.Drawing.Color]::FromName($Fill))
+            try { $g.FillPath($brush, $path) } finally { $brush.Dispose() }
+        }
+        if ($Border) {
+            $pen = New-Object System.Drawing.Pen -ArgumentList ([System.Drawing.Color]::FromName($Border)), ([single]$BorderWidth)
+            try { $g.DrawPath($pen, $path) } finally { $pen.Dispose() }
+        }
+    }
+    finally { $path.Dispose() }
+}
+function Draw-Dot {
+    param($E, [string]$Fill, [double]$X, [double]$Y, [double]$D)
+    $brush = New-Object System.Drawing.SolidBrush -ArgumentList ([System.Drawing.Color]::FromName($Fill))
+    try { $E.Graphics.FillEllipse($brush, [single]$X, [single]$Y, [single]$D, [single]$D) } finally { $brush.Dispose() }
+}
+
+function Format-DetectedLine {
+    # "3440x1440 -> 21-9"  becomes  "3440 x 1440  ->  21-9" with the proper multiplication sign and arrow (added at runtime: this file stays ASCII).
+    param([string]$Line)
+    $t = ($Line.Trim() -replace '\s*->\s*', ('  ' + [char]0x2192 + '  '))
+    $t -replace '\b(\d+)\s*x\s*(\d+)\b', ('$1' + [char]0x00D7 + '$2')
+}
+
+function Get-RatioRect {
+    # The proportional preview rectangle for an aspect ratio like "21-9": fitted into MaxW x MaxH, centred in the box. $null if unparsable.
+    param([string]$Ratio, [double]$BoxW, [double]$BoxH, [double]$MaxW = 60, [double]$MaxH = 36)
+    $parts = $Ratio -split '[-:x/]'
+    if ($parts.Count -ne 2) { return $null }
+    $w = 0.0; $h = 0.0
+    if (-not ([double]::TryParse($parts[0], [ref]$w) -and [double]::TryParse($parts[1], [ref]$h))) { return $null }
+    if ($w -le 0 -or $h -le 0) { return $null }
+    $scale = [Math]::Min($MaxW / $w, $MaxH / $h)
+    $rw = $w * $scale; $rh = $h * $scale
+    [pscustomobject]@{ X = ($BoxW - $rw) / 2; Y = ($BoxH - $rh) / 2; W = $rw; H = $rh }
+}
+
+function Get-ToggleGeometry {
+    # Track (pill) and thumb of the switch for a control of W x H.
+    param([double]$W, [double]$H, [bool]$On)
+    $ph = [Math]::Min($H - 2, 24); $pw = [Math]::Max($W - 2, $ph * 1.8)
+    $x0 = ($W - $pw) / 2; $y0 = ($H - $ph) / 2; $margin = 3; $d = $ph - 2 * $margin
+    $minX = $x0 + $margin; $maxX = $x0 + $pw - $margin - $d
+    [pscustomobject]@{ TrackX = $x0; TrackY = $y0; TrackW = $pw; TrackH = $ph; Radius = $ph / 2
+        ThumbX = $(if ($On) { $maxX } else { $minX }); ThumbY = $y0 + $margin; ThumbD = $d }
+}
+
+function Paint-RatioPreview {
+    param($Ctl, $E)
+    $r = Get-RatioRect $Ctl.Tag.Ratio $Ctl.Width $Ctl.Height
+    if (-not $r) { return }
+    Set-AntiAlias $E
+    Draw-RoundRect $E 'Window' 'Highlight' 1.5 $r.X $r.Y $r.W $r.H 2
+}
+
+function Paint-Card {
+    # Outline of a tile / option card: thicker and in the highlight colour while its switch or checkbox is on.
+    param($Ctl, $E)
+    $on = [bool]$Ctl.Tag.Check.Checked
+    Set-AntiAlias $E
+    Draw-RoundRect $E 'Window' $(if ($on) { 'Highlight' } else { 'ControlLight' }) $(if ($on) { 2 } else { 1 }) 1 1 ($Ctl.Width - 3) ($Ctl.Height - 3) 8
+}
+
+function Paint-Toggle {
+    param($Ctl, $E)
+    $on = [bool]$Ctl.Checked
+    $g = Get-ToggleGeometry $Ctl.Width $Ctl.Height $on
+    Set-AntiAlias $E
+    Draw-RoundRect $E $(if ($on) { 'Highlight' } else { 'ControlDark' }) $null 0 $g.TrackX $g.TrackY $g.TrackW $g.TrackH $g.Radius
+    Draw-Dot $E 'White' $g.ThumbX $g.ThumbY $g.ThumbD
+}
+
+function Switch-CardCheck {
+    # Clicking anywhere on a tile or option card flips its checkbox / switch.
+    param($Ctl)
+    $chk = $Ctl.Tag.Check
+    if ($chk.Enabled) { $chk.Checked = -not $chk.Checked }
+}
+
+function New-ToggleCard {
+    # A card with a title, a description and a switch on the right. Returns @{ Card; Check } (Check is the CheckBox that holds the state).
+    param([string]$Title, [string]$Detail, [bool]$Checked = $false, [bool]$Enabled = $true, [int]$Width = 700)
+    $card = New-Ctl 'Panel' @{ Width = $Width; Height = 74; BackColor = (New-SysColor 'Window'); Margin = (New-Pad4 0 0 0 10) }
+    $toggle = New-Ctl 'CheckBox' @{ Appearance = 'Button'; FlatStyle = 'Flat'; Text = ''; Width = 46; Height = 24; Left = ($Width - 62); Top = 25; Checked = $Checked; Enabled = $Enabled }
+    Set-FlatInvisible $toggle 'Window'
+    $head = New-Ctl 'Label' @{ Text = $Title; Left = 16; Top = 10; Width = ($Width - 100); Height = 20; Font = (New-UiFont 'Segoe UI' 9 $true); Enabled = $Enabled }
+    $body = New-Ctl 'Label' @{ Text = $Detail; Left = 16; Top = 32; Width = ($Width - 100); Height = 34; Enabled = $Enabled }
+    foreach ($x in $head, $body, $toggle) { Add-Child $card $x }
+    $tag = @{ Check = $toggle; Card = $card }
+    foreach ($x in $card, $head, $body, $toggle) { $x.Tag = $tag }
+    foreach ($x in $card, $head, $body) { On $x 'Click' { param($s, $e) Switch-CardCheck $s }; Set-HandCursor $x }
+    On $card 'Paint' { param($s, $e) Paint-Card $s $e }
+    On $toggle 'Paint' { param($s, $e) Paint-Toggle $s $e }
+    On $toggle 'CheckedChanged' { param($s, $e) Refresh-Ctl $s; Refresh-Ctl $s.Tag.Card }
+    Enable-DoubleBuffer $card
+    @{ Card = $card; Check = $toggle }
+}
+
+function New-RatioTile {
+    # A selectable tile for one aspect ratio: checkbox, name, "connected display" note and a proportional preview.
+    param([string]$Ratio, [bool]$Checked, [bool]$Connected)
+    $tile = New-Ctl 'Panel' @{ Width = 220; Height = 72; BackColor = (New-SysColor 'Window'); Margin = (New-Pad4 0 0 12 12) }
+    $check = New-Ctl 'CheckBox' @{ Text = ''; Left = 12; Top = 25; Width = 20; Height = 20; Checked = $Checked }
+    $name = New-Ctl 'Label' @{ Text = $Ratio; Left = 38; Top = 14; Width = 80; Height = 22; Font = (New-UiFont 'Segoe UI' 10 $true) }
+    $note = New-Ctl 'Label' @{ Text = $(if ($Connected) { 'Connected display' } else { '' }); Left = 38; Top = 38; Width = 100; Height = 18 }
+    $preview = New-Ctl 'Panel' @{ Left = 144; Top = 14; Width = 68; Height = 44; BackColor = (New-SysColor 'Window') }
+    foreach ($x in $check, $name, $note, $preview) { Add-Child $tile $x }
+    $tag = @{ Ratio = $Ratio; Check = $check; Card = $tile }
+    foreach ($x in $tile, $check, $name, $note, $preview) { $x.Tag = $tag }
+    foreach ($x in $tile, $name, $note, $preview) { On $x 'Click' { param($s, $e) Switch-CardCheck $s }; Set-HandCursor $x }
+    On $tile 'Paint' { param($s, $e) Paint-Card $s $e }
+    On $preview 'Paint' { param($s, $e) Paint-RatioPreview $s $e }
+    On $check 'CheckedChanged' { param($s, $e) Refresh-Ctl $s.Tag.Card }
+    Enable-DoubleBuffer $tile
+    Enable-DoubleBuffer $preview
+    @{ Tile = $tile; Check = $check; Ratio = $Ratio }
+}
 function New-PageBody { New-Ctl 'FlowLayoutPanel' @{ Dock = 'Fill'; FlowDirection = 'TopDown'; WrapContents = $false; AutoScroll = $true; Padding = (New-Pad 16) } }
 
 function New-WelcomePage($facts) {
@@ -413,7 +562,7 @@ function New-WelcomePage($facts) {
     Add-Child $body (& $line ([bool]$facts.WallpaperEngine) $(if ($facts.WallpaperEngine) { "Wallpaper Engine: $($facts.WallpaperEngine)" } else { 'Wallpaper Engine was not found. It is what actually draws the wallpaper; install it from Steam (then start it once).' }))
     Add-Child $body (& $line ([bool]$facts.OpenRgb) $(if ($facts.OpenRgb) { "OpenRGB: $($facts.OpenRgb) (your RGB devices can follow the wallpaper colour)" } else { 'OpenRGB was not found. It is optional: without it the RGB sync is skipped (https://openrgb.org).' }))
     Add-Child $body (& $line $facts.Winget $(if ($facts.Winget) { 'winget is available, so missing programs can be installed for you.' } else { 'winget is not available, so missing programs have to be installed by hand.' }))
-    @{ Key = 'welcome'; Title = 'Welcome'; Subtitle = 'Install or update Wallpaper-changer'; Panel = $body; Ctl = @{}; OnShow = $null; Validate = $null }
+    @{ Key = 'welcome'; Title = 'Welcome'; Subtitle = 'Install or update Wallpaper-changer'; Panel = $body; Ctl = @{}; OnShow = $null; Validate = $null; Skip = $null }
 }
 
 function New-WallpapersPage($facts) {
@@ -434,25 +583,18 @@ function New-WallpapersPage($facts) {
     Add-Child $body $row
     $c.DirNote = New-Text $(if ($facts.ConfigExists) { 'This is the folder from your existing settings (config.json); edit that file to change it.' } else { '' })
     Add-Child $body $c.DirNote
-    $c.RatiosTitle = New-Text 'Aspect ratios to install:' $true
-    $c.Detected = New-Text ''
-    $c.Ratios = New-Ctl 'CheckedListBox' @{ CheckOnClick = $true; Width = 300; Height = 100 }
-    $c.Nsfw = New-Ctl 'CheckBox' @{ Text = 'Also copy the NSFW wallpapers (files named nsfw-*)'; AutoSize = $true; Margin = (New-Pad4 0 8 0 2) }
     $c.Warn = New-Text 'Careful: wallpapers in the chosen ratio folders that are not in the repo are DELETED (files named nsfw-* never are). Pick "leave alone" if your folder is your own library.' $true (New-Rgb 192 57 43)
-    foreach ($x in $c.RatiosTitle, $c.Detected, $c.Ratios, $c.Nsfw, $c.Warn) { Add-Child $body $x }
+    Add-Child $body $c.Warn
     # handlers are plain script blocks calling named functions that read $script:Pg / $script:Facts
     On $c.Sync 'CheckedChanged' { Update-WallpapersPage }
     On $c.Browse 'Click' { Select-WallpaperFolder }
-    @{ Key = 'wallpapers'; Title = 'Wallpapers'; Subtitle = 'Where the wallpapers come from and which ones to copy'; Panel = $body; Ctl = $c
-        OnShow = { Show-WallpapersPage }; Validate = { Test-WallpapersPage } }
+    @{ Key = 'wallpapers'; Title = 'Wallpapers'; Subtitle = 'Where the wallpapers come from'; Panel = $body; Ctl = $c
+        OnShow = { Show-WallpapersPage }; Validate = { Test-WallpapersPage }; Skip = $null }
 }
 
 function Update-WallpapersPage {
     $c = $script:Pg.wallpapers.Ctl
-    $on = [bool]$c.Sync.Checked
-    $c.Ratios.Enabled = $on
-    $c.Nsfw.Enabled = $on -and [bool]$script:Facts.Source.HasNsfw
-    $c.Warn.Visible = $on
+    $c.Warn.Visible = [bool]$c.Sync.Checked
 }
 
 function Select-WallpaperFolder {
@@ -470,11 +612,6 @@ function Show-WallpapersPage {
     $c.Dir.Text = $facts.WallpaperDir
     if ($src.Path) {
         $c.Info.Text = "Wallpapers from: $($src.Path)" + $(if ($src.UsingDefault) { ' (the bundled defaults; put your own in a folder called "wallpapers" next to this installer to use those instead)' } else { '' })
-        $sugg = Get-SuggestedAspectRatios -Available $src.Ratios -Previous $facts.PreviousRatios
-        $pre = if (@($sugg.Suggested).Count -gt 0) { @($sugg.Suggested) } else { @($src.Ratios) }
-        foreach ($r in $src.Ratios) { Add-ListItem $c.Ratios $r ($pre -contains $r) }
-        if (@($sugg.Detected).Count -gt 0) { $c.Detected.Text = 'Connected displays: ' + (@($sugg.Detected) -join ', ') + ' (these ratios are pre-ticked)' }
-        $c.Nsfw.Visible = [bool]$src.HasNsfw
         $c.Skip.Checked = [bool]$facts.HasLibrary         # an existing library is never the default target of a deleting sync
         $c.Sync.Checked = -not [bool]$facts.HasLibrary
     }
@@ -482,15 +619,69 @@ function Show-WallpapersPage {
         $c.Info.Text = 'No usable wallpaper source was found next to this installer (expected wallpapers\sfw\<aspect-ratio>\...), so nothing can be copied. Put your wallpapers directly into the folder below, in one folder per aspect ratio (16-9, 21-9, ...).'
         $c.Sync.Enabled = $false
         $c.Skip.Checked = $true
-        foreach ($x in $c.RatiosTitle, $c.Detected, $c.Ratios, $c.Nsfw) { $x.Visible = $false }
     }
     Update-WallpapersPage
 }
 
 function Test-WallpapersPage {
     $c = $script:Pg.wallpapers.Ctl
-    if ($c.Sync.Checked -and @(Get-CheckedTexts $c.Ratios).Count -eq 0) { Show-Msg 'Tick at least one aspect ratio.' 'Information'; return $false }
     if (-not $c.Dir.Text.Trim()) { Show-Msg 'Choose a wallpaper folder.' 'Information'; return $false }
+    return $true
+}
+
+function New-RatiosPage($facts) {
+    $body = New-PageBody
+    $c = @{ Filled = $false; Tiles = @() }
+    $c.Detected = New-Ctl 'FlowLayoutPanel' @{ FlowDirection = 'TopDown'; WrapContents = $false; AutoSize = $true; BorderStyle = 'FixedSingle'; Padding = (New-Pad 10); Margin = (New-Pad4 0 0 0 12); Visible = $false }
+    $c.TilesTitle = New-Text 'Aspect ratios to install' $true
+    $c.OnlyOne = New-Text ''
+    $c.OnlyOne.Visible = $false
+    $c.TilesFlow = New-Ctl 'FlowLayoutPanel' @{ FlowDirection = 'LeftToRight'; WrapContents = $true; AutoSize = $true; MaximumSize = (New-Size $script:WrapWidth 0) }
+    $nsfw = New-ToggleCard 'NSFW wallpapers' 'Also copy the NSFW set (files named nsfw-*) for the ratios chosen above.' $false $true
+    $c.NsfwCard = $nsfw.Card
+    $c.Nsfw = $nsfw.Check
+    $c.NsfwCard.Visible = $false
+    foreach ($x in $c.Detected, $c.TilesTitle, $c.OnlyOne, $c.TilesFlow, $c.NsfwCard) { Add-Child $body $x }
+    @{ Key = 'ratios'; Title = 'Aspect ratios'; Subtitle = 'Review your displays and pick the wallpaper sets to copy'; Panel = $body; Ctl = $c
+        OnShow = { Show-RatiosPage }; Validate = { Test-RatiosPage }; Skip = { Test-RatiosPageSkipped } }
+}
+
+function Test-RatiosPageSkipped {
+    # Nothing to choose when no wallpapers are going to be copied.
+    -not ($script:Facts.Source.Path -and $script:Pg.wallpapers.Ctl.Sync.Checked)
+}
+
+function Show-RatiosPage {
+    $facts = $script:Facts
+    $c = $script:Pg.ratios.Ctl
+    $src = $facts.Source
+    if ($c.Filled) { return }
+    $c.Filled = $true
+    $sugg = Get-SuggestedAspectRatios -Available $src.Ratios -Previous $facts.PreviousRatios
+    $pre = if (@($sugg.Suggested).Count -gt 0) { @($sugg.Suggested) } else { @($src.Ratios) }
+    if (@($sugg.Detected).Count -gt 0) {
+        Add-Child $c.Detected (New-Text 'Detected displays' $true)
+        foreach ($d in @($sugg.Detected)) { Add-Child $c.Detected (New-Text (Format-DetectedLine $d)) }
+        $c.Detected.Visible = $true
+    }
+    if (@($src.Ratios).Count -gt 1) {
+        foreach ($r in $src.Ratios) {
+            $t = New-RatioTile $r ($pre -contains $r) (@($sugg.Connected) -contains $r)
+            Add-Child $c.TilesFlow $t.Tile
+            $c.Tiles += $t
+        }
+    }
+    else {
+        $c.TilesTitle.Visible = $false
+        $c.OnlyOne.Text = "Only $(@($src.Ratios)[0]) is available, so that is what will be copied."
+        $c.OnlyOne.Visible = $true
+    }
+    $c.NsfwCard.Visible = [bool]$src.HasNsfw
+}
+
+function Test-RatiosPage {
+    $c = $script:Pg.ratios.Ctl
+    if (@($c.Tiles).Count -gt 0 -and @($c.Tiles | Where-Object { $_.Check.Checked }).Count -eq 0) { Show-Msg 'Select at least one aspect ratio.' 'Information'; return $false }
     return $true
 }
 
@@ -513,7 +704,7 @@ function New-ProgramsPage($facts) {
     & $row 'Ahk' 'AutoHotkey v2 (keyboard shortcuts)' 'Needed for Win+Shift+W (random wallpaper) and Win+W (picker).' $facts.Ahk $true $true
     & $row 'Python' 'Python and PyQt6 (wallpaper picker and thumbnails)' 'Python 3.13 if you have none (per user), plus a private environment with PyQt6 (about 100 MB); nothing changes in your own Python.' $facts.Python (-not $facts.PythonBase) $true
     & $row 'FilePilot' 'File Pilot (optional)' 'A fast third-party file manager (proprietary, free during its beta). Wallpaper-changer works without it.' $facts.FilePilot $true $false
-    @{ Key = 'programs'; Title = 'Programs'; Subtitle = 'Tools Wallpaper-changer needs'; Panel = $body; Ctl = $c; OnShow = $null; Validate = { Test-ProgramsPage } }
+    @{ Key = 'programs'; Title = 'Programs'; Subtitle = 'Tools Wallpaper-changer needs'; Panel = $body; Ctl = $c; OnShow = $null; Validate = { Test-ProgramsPage }; Skip = $null }
 }
 
 function Test-ProgramsPage {
@@ -528,17 +719,16 @@ function New-ExtrasPage($facts) {
     $body = New-PageBody
     $c = @{}
     $add = {
-        param($key, $text, $detail, $checked, $enabled)
-        $box = New-Ctl 'CheckBox' @{ Text = $text; AutoSize = $true; Checked = [bool]$checked; Enabled = [bool]$enabled; Margin = (New-Pad4 0 10 0 0) }
-        Add-Child $body $box
-        Add-Child $body (New-Text $detail $false $null 22)
-        $c[$key] = $box
+        param($key, $title, $detail, $checked, $enabled)
+        $card = New-ToggleCard $title $detail ([bool]$checked) ([bool]$enabled)
+        Add-Child $body $card.Card
+        $c[$key] = $card.Check
     }
     & $add 'BuildCache' 'Prepare thumbnails and accent colours now' 'One time, a few minutes for a big library; the picker then opens instantly. Only does something once wallpapers are in place.' $true $true
     & $add 'CacheWatcher' 'Keep them up to date in the background' 'A small hidden PowerShell process started at login, idle until your wallpaper folder changes.' $false $true
     & $add 'Hotkeys' 'Keyboard shortcuts at login' 'Win+Shift+W random, Win+Ctrl+Shift+W SFW, Win+Shift+Alt+W NSFW, Win+W picker (uses AutoHotkey).' $true $true
-    & $add 'OpenRgbTask' 'Run OpenRGB as administrator at logon (one permission prompt)' $(if ($facts.OpenRgb) { 'So changing the wallpaper never needs a permission prompt for the RGB sync.' } else { 'OpenRGB was not found, so this is not available.' }) $false ([bool]$facts.OpenRgb)
-    @{ Key = 'extras'; Title = 'Extras'; Subtitle = 'Optional extras'; Panel = $body; Ctl = $c; OnShow = $null; Validate = { Test-ExtrasPage } }
+    & $add 'OpenRgbTask' 'Run OpenRGB as administrator at logon' $(if ($facts.OpenRgb) { 'One permission prompt now, so changing the wallpaper never needs one for the RGB sync.' } else { 'OpenRGB was not found, so this is not available.' }) $false ([bool]$facts.OpenRgb)
+    @{ Key = 'extras'; Title = 'Extras'; Subtitle = 'Choose which optional actions should be performed'; Panel = $body; Ctl = $c; OnShow = $null; Validate = { Test-ExtrasPage }; Skip = $null }
 }
 
 function Test-ExtrasPage {
@@ -552,10 +742,14 @@ function Test-ExtrasPage {
 
 function Get-WizardChoices {
     param($facts, $pages)
-    $w = $pages.wallpapers.Ctl; $p = $pages.programs.Ctl; $x = $pages.extras.Ctl
+    $w = $pages.wallpapers.Ctl; $r = $pages.ratios.Ctl; $p = $pages.programs.Ctl; $x = $pages.extras.Ctl
+    $sync = [bool]$w.Sync.Checked
+    $ratios = @()
+    if ($sync -and @($r.Tiles).Count -gt 0) { $ratios = @($r.Tiles | Where-Object { $_.Check.Checked } | ForEach-Object { $_.Ratio }) }
+    elseif ($sync) { $ratios = @($facts.Source.Ratios) }                 # a single available ratio: nothing to pick
     @{
         InstallDir = $facts.InstallDir; ConfigExists = [bool]$facts.ConfigExists; WallpaperDir = $w.Dir.Text.Trim()
-        Sync = [bool]$w.Sync.Checked; Ratios = @(Get-CheckedTexts $w.Ratios); Nsfw = [bool]($w.Nsfw.Checked -and $w.Nsfw.Visible)
+        Sync = $sync; Ratios = $ratios; Nsfw = [bool]($sync -and $r.Nsfw.Checked -and $r.NsfwCard.Visible)
         Matugen = [bool]$p.Matugen.Checked; Ahk = [bool]$p.Ahk.Checked; Python = [bool]$p.Python.Checked; FilePilot = [bool]$p.FilePilot.Checked
         BuildCache = [bool]$x.BuildCache.Checked; CacheWatcher = [bool]$x.CacheWatcher.Checked
         Hotkeys = [bool]$x.Hotkeys.Checked; OpenRgbTask = [bool]$x.OpenRgbTask.Checked
@@ -567,18 +761,103 @@ function New-SummaryPage {
     $c = @{ Text = New-Text '' }
     Add-Child $body $c.Text
     Add-Child $body (New-Text 'Press Install to start. Windows may ask for permission a few times (winget, OpenRGB); a dialog appears here if the installer needs anything else from you.')
-    @{ Key = 'summary'; Title = 'Ready to install'; Subtitle = 'Check the choices'; Panel = $body; Ctl = $c; OnShow = $null; Validate = $null }
+    @{ Key = 'summary'; Title = 'Ready to install'; Subtitle = 'Check the choices'; Panel = $body; Ctl = $c; OnShow = $null; Validate = $null; Skip = $null }
 }
 
 function New-RunPage {
     $body = New-Ctl 'Panel' @{ Dock = 'Fill'; Padding = (New-Pad 16) }
     $c = @{}
-    $c.Status = New-Ctl 'Label' @{ Dock = 'Top'; AutoSize = $false; Height = 24; Text = 'Starting...' }
+    $c.Status = New-Ctl 'Label' @{ Dock = 'Fill'; AutoSize = $false; Text = 'Starting...'; TextAlign = 'MiddleLeft' }
+    $c.LogToggle = New-Ctl 'CheckBox' @{ Appearance = 'Button'; Text = 'Show log'; Dock = 'Right'; Width = 90; TextAlign = 'MiddleCenter'; Visible = $false }
+    $c.Header = New-Ctl 'Panel' @{ Dock = 'Top'; Height = 30 }
+    Add-Child $c.Header $c.Status
+    Add-Child $c.Header $c.LogToggle                                          # fill first, then the edge
     $c.Bar = New-Ctl 'ProgressBar' @{ Dock = 'Top'; Style = 'Marquee'; Height = 18 }
     $c.Live = New-Ctl 'Label' @{ Dock = 'Bottom'; AutoSize = $false; Height = 22; Font = (New-UiFont 'Consolas' 9) }
-    $c.Log = New-Ctl 'TextBox' @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Vertical'; Font = (New-UiFont 'Consolas' 9); BackColor = (New-Rgb 255 255 255) }
-    foreach ($x in $c.Log, $c.Live, $c.Bar, $c.Status) { Add-Child $body $x }       # dock order: fill first, then the edges
-    @{ Key = 'run'; Title = 'Installing'; Subtitle = 'This can take a while'; Panel = $body; Ctl = $c; OnShow = $null; Validate = $null }
+    $c.Log = New-Ctl 'TextBox' @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Vertical'; Font = (New-UiFont 'Consolas' 9); BackColor = (New-SysColor 'Window') }
+    $c.Summary = New-Ctl 'FlowLayoutPanel' @{ Dock = 'Fill'; FlowDirection = 'TopDown'; WrapContents = $false; AutoScroll = $true; Padding = (New-Pad 12); BackColor = (New-SysColor 'Window'); BorderStyle = 'FixedSingle'; Visible = $false }
+    foreach ($x in $c.Log, $c.Summary, $c.Live, $c.Bar, $c.Header) { Add-Child $body $x }       # dock order: fill first, then the edges
+    On $c.LogToggle 'CheckedChanged' { Switch-RunView }
+    @{ Key = 'run'; Title = 'Installing'; Subtitle = 'This can take a while'; Panel = $body; Ctl = $c; OnShow = $null; Validate = $null; Skip = $null }
+}
+
+function Switch-RunView {
+    # After the run: summary card by default, the raw log on demand.
+    $c = $script:Pg.run.Ctl
+    $showLog = [bool]$c.LogToggle.Checked
+    $c.Log.Visible = $showLog
+    $c.Summary.Visible = -not $showLog
+    $c.LogToggle.Text = $(if ($showLog) { 'Hide log' } else { 'Show log' })
+}
+
+function New-CodeBlock {
+    param([string]$Text)
+    $lines = @($Text -split "`r?`n").Count
+    New-Ctl 'TextBox' @{ Text = $Text; Multiline = $true; ReadOnly = $true; WordWrap = $true; ScrollBars = 'None'; BorderStyle = 'FixedSingle'
+        Font = (New-UiFont 'Consolas' 9); BackColor = (New-SysColor 'ControlLight'); Width = ($script:WrapWidth - 30); Height = (18 * $lines + 10); Margin = (New-Pad4 0 0 0 10) }
+}
+
+function Get-CompletionContent {
+    # What to tell the user when the run ends. Pure function (testable): returns @{ Kind = 'heading'|'text'|'code'; Text }.
+    param([hashtable]$Choices, $Facts, [int]$ExitCode, [string[]]$LogLines)
+    $items = [System.Collections.Generic.List[object]]::new()
+    $add = { param($kind, $text) $items.Add(@{ Kind = $kind; Text = $text }) }
+    if ($ExitCode -ne 0) {
+        & $add 'heading' "The installer stopped (exit code $ExitCode)"
+        & $add 'text' 'Running the wizard again is safe: it updates what is already installed and keeps your settings. Click Show log for the full output; the last lines were:'
+        & $add 'code' ((@($LogLines | Where-Object { $_ -and $_.Trim() }) | Select-Object -Last 15) -join "`r`n")
+        return $items.ToArray()
+    }
+    $dir = $Choices.InstallDir
+    & $add 'heading' 'Installation complete!'
+    & $add 'text' "Wallpaper-changer is installed in $dir."
+    if ($Choices.Hotkeys) {
+        & $add 'heading' 'Keyboard shortcuts'
+        $keys = @('Win+Shift+W          random wallpaper', 'Win+Ctrl+Shift+W     random SFW wallpaper')
+        if ($Choices.Nsfw) { $keys += 'Win+Shift+Alt+W      random NSFW wallpaper' }
+        $keys += 'Win+W                wallpaper picker'
+        & $add 'code' ($keys -join "`r`n")
+    }
+    else {
+        & $add 'heading' 'Changing the wallpaper'
+        & $add 'text' 'Run this to pick a random wallpaper:'
+        & $add 'code' "pwsh -File `"$dir\setRandomWallpaper-WE.ps1`""
+    }
+    if (-not $Facts.WallpaperEngine) {
+        & $add 'heading' 'Wallpaper Engine'
+        & $add 'text' 'Wallpaper Engine was not found. It is what draws the wallpaper: install it from Steam and start it once.'
+    }
+    $ownSource = $Choices.Sync -and -not $Facts.Source.UsingDefault
+    if (-not $ownSource) {
+        & $add 'heading' 'Adding wallpapers'
+        & $add 'text' "Put your wallpapers in $($Choices.WallpaperDir), one folder per aspect ratio (16-9, 21-9, ...) with a folder per series inside."
+        if ($Choices.CacheWatcher) { & $add 'text' 'The background watcher refreshes thumbnails and accent colours automatically.' }
+        else {
+            & $add 'text' 'To refresh thumbnails and accent colours after adding wallpapers, run:'
+            & $add 'code' "pwsh -File `"$dir\Build-WallpaperCache.ps1`""
+        }
+    }
+    & $add 'heading' 'Updating later'
+    & $add 'text' 'Run Install-Windows-GUI.cmd again. It updates the scripts and keeps your settings and caches.'
+    return $items.ToArray()
+}
+
+function Show-Completion {
+    param($W, [int]$ExitCode)
+    $c = $W.Pages.run.Ctl
+    $items = Get-CompletionContent (Get-WizardChoices $W.Facts $W.Pages) $W.Facts $ExitCode @($W.LogLines)
+    Clear-Children $c.Summary
+    foreach ($it in $items) {
+        switch ($it.Kind) {
+            'heading' { Add-Child $c.Summary (New-Text $it.Text $true) }
+            'code' { Add-Child $c.Summary (New-CodeBlock $it.Text) }
+            default { Add-Child $c.Summary (New-Text $it.Text) }
+        }
+    }
+    $c.LogToggle.Checked = $false
+    $c.LogToggle.Visible = $true
+    $c.Log.Visible = $false
+    $c.Summary.Visible = $true
 }
 
 function Start-InstallRun {
@@ -594,6 +873,7 @@ function Start-InstallRun {
     $runner.Start($pwsh, (ConvertTo-ArgumentString $argList), $script:Repo, $envVars)
     $W.Runner = $runner
     $W.Run = @{ Done = $false; ExitCode = $null }
+    $W.LogLines = [System.Collections.Generic.List[string]]::new()
     $W.Timer = New-PumpTimer 120 { Step-InstallRun $script:W }
     $W.Timer.Start()
     $runner
@@ -607,6 +887,7 @@ function Step-InstallRun {
     try {
         $o = $r.Pump()
         Add-LogLines $c.Log $o.Lines
+        foreach ($l in @($o.Lines)) { [void]$W.LogLines.Add([string]$l) }
         $c.Live.Text = $o.Live
         if ($o.Live -match '(\d{1,3})\s?%') { $c.Bar.Style = 'Continuous'; $c.Bar.Value = [Math]::Min(100, [int]$Matches[1]) }
         elseif (@($o.Lines).Count -gt 0) { $c.Bar.Style = 'Marquee' }
@@ -634,20 +915,34 @@ function Complete-InstallRun {
     $c.Bar.Style = 'Continuous'
     $c.Bar.Value = $(if ($ExitCode -eq 0) { 100 } else { 0 })
     $c.Live.Text = ''
-    $c.Status.Text = $(if ($ExitCode -eq 0) { 'Done. Wallpaper-changer is installed.' } else { "The installer stopped with exit code $ExitCode - see the log above." })
+    $c.Status.Text = $(if ($ExitCode -eq 0) { 'Done.' } else { "The installer stopped with exit code $ExitCode - click Show log for the details." })
     $W.Title.Text = $(if ($ExitCode -eq 0) { 'Finished' } else { 'Something went wrong' })
+    Show-Completion $W $ExitCode
     Update-WizardButtons $W
+}
+
+function Get-PageSkipped {
+    param($W, [string]$Key)
+    $skip = $W.Pages[$Key].Skip
+    [bool]($skip -and (& $skip))
+}
+
+function Get-NavIndex {
+    # Index of the next (Step=1) or previous (Step=-1) page that is not skipped; out of range when there is none.
+    param($W, [int]$From, [int]$Step)
+    $i = $From + $Step
+    while ($i -ge 0 -and $i -lt $W.Order.Count -and (Get-PageSkipped $W $W.Order[$i])) { $i += $Step }
+    $i
 }
 
 function Update-WizardButtons {
     param($W)
-    $i = $W.Index
-    $last = $W.Order.Count - 1
-    $running = ($i -eq $last) -and $W.Run -and -not $W.Run.Done
-    $W.Back.Enabled = ($i -gt 0) -and ($i -lt $last)
+    $key = $W.Order[$W.Index]
+    $running = ($key -eq 'run') -and $W.Run -and -not $W.Run.Done
+    $W.Back.Enabled = ((Get-NavIndex $W $W.Index -1) -ge 0) -and ($key -ne 'run')
     $W.Cancel.Enabled = -not ($W.Run -and $W.Run.Done)
     $W.Next.Enabled = -not $running
-    $W.Next.Text = switch ($i) { ($last - 1) { 'Install' } $last { 'Finish' } default { 'Next >' } }
+    $W.Next.Text = switch ($key) { 'summary' { 'Install' } 'run' { 'Finish' } default { 'Next >' } }
 }
 
 function Show-WizardPage {
@@ -672,7 +967,13 @@ function Invoke-WizardNext {
     if ($key -eq 'run') { Close-Wizard $W; return }                      # Finish
     $v = $W.Pages[$key].Validate
     if ($v -and -not (& $v)) { return }
-    Show-WizardPage $W ($W.Index + 1)
+    Show-WizardPage $W (Get-NavIndex $W $W.Index 1)
+}
+
+function Invoke-WizardBack {
+    param($W)
+    $i = Get-NavIndex $W $W.Index -1
+    if ($i -ge 0) { Show-WizardPage $W $i }
 }
 
 function Close-Wizard { param($W) Close-Form $W.Form }
@@ -694,6 +995,7 @@ function New-Wizard {
     $pages = [ordered]@{}
     $pages.welcome = New-WelcomePage $Facts
     $pages.wallpapers = New-WallpapersPage $Facts
+    $pages.ratios = New-RatiosPage $Facts
     $pages.programs = New-ProgramsPage $Facts
     $pages.extras = New-ExtrasPage $Facts
     $pages.summary = New-SummaryPage
@@ -715,10 +1017,10 @@ function New-Wizard {
     foreach ($x in $pageHost, $header, $footer) { Add-Child $form $x }       # dock order: fill first, then the edges
 
     $W = @{ Form = $form; Pages = $pages; Order = @($pages.Keys); Index = 0; Facts = $Facts; Title = $title; Subtitle = $subtitle
-        Back = $back; Next = $next; Cancel = $cancel; Runner = $null; Run = $null; Timer = $null }
+        Back = $back; Next = $next; Cancel = $cancel; Runner = $null; Run = $null; Timer = $null; LogLines = $null }
     $script:W = $W
     $script:Pg = $pages
-    On $back 'Click' { Show-WizardPage $script:W ($script:W.Index - 1) }
+    On $back 'Click' { Invoke-WizardBack $script:W }
     On $next 'Click' { try { Invoke-WizardNext $script:W } catch { Show-Msg "Something went wrong: $($_.Exception.Message)" 'Error' } }
     On $cancel 'Click' { Invoke-WizardCancel $script:W }
     On $form 'FormClosing' ({

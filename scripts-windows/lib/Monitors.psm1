@@ -23,18 +23,19 @@ function Get-WcMonitors {
 function Get-SuggestedAspectRatios {
     # Which of the available aspect-ratio folders to pre-tick: the ones matching the connected monitors,
     # plus the previous choice. Used by install-Windows.ps1 and Install-Windows-GUI.ps1.
-    # Returns Suggested (folder names) and Detected (human-readable "3440x1440 -> 21-9" lines).
+    # Returns Suggested (folder names), Connected (only the ratios that came from a detected monitor) and
+    # Detected (human-readable "3440x1440 -> 21-9" lines).
     param([Parameter(Mandatory)][string[]]$Available, [string[]]$Previous = @())
     $suggested = @($Previous | Where-Object { $_ })
-    $detected = @()
+    $detected = @(); $connected = @()
     try {
         foreach ($m in (Get-WcMonitors)) {
             $r = Get-AspectFolder -Width $m.Width -Height $m.Height -Folders $Available
-            if ($r) { $suggested += $r; $detected += ('{0}x{1} -> {2}' -f $m.Width, $m.Height, $r) }
+            if ($r) { $suggested += $r; $connected += $r; $detected += ('{0}x{1} -> {2}' -f $m.Width, $m.Height, $r) }
         }
     }
     catch { }                                    # no monitor info: previous choice / all
-    [pscustomobject]@{ Suggested = @($suggested | Select-Object -Unique); Detected = $detected }
+    [pscustomobject]@{ Suggested = @($suggested | Select-Object -Unique); Connected = @($connected | Select-Object -Unique); Detected = $detected }
 }
 
 Export-ModuleMember -Function *-*

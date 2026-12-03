@@ -28,7 +28,7 @@
 
 .NOTES
   Every question can be answered in advance with an environment variable WC_ANSWER_<KEY>=y|n, which is how
-  Install-Windows-GUI.ps1 drives this script: RUST, MATUGEN, FILEPILOT, AUTOHOTKEY, PYTHON, PYVENV (dependencies),
+  Install-Windows-GUI.ps1 drives this script: RUST, BUILDTOOLS, MATUGEN, FILEPILOT, AUTOHOTKEY, PYTHON, PYVENV (dependencies),
   SYNC_WALLPAPERS, NSFW, BUILD_CACHE, CACHE_WATCHER. Unset ones are asked as usual.
 #>
 [CmdletBinding()]

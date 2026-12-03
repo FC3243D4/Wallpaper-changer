@@ -151,6 +151,7 @@ function Get-InstallPlan {
         NSFW            = & $yn ($c.Sync -and $c.Nsfw)
         MATUGEN         = & $yn $c.Matugen
         RUST            = & $yn $c.Matugen          # only asked when cargo is missing
+        BUILDTOOLS      = & $yn $c.Matugen          # only asked when the C++ linker is missing
         AUTOHOTKEY      = & $yn $c.Ahk
         PYTHON          = & $yn $c.Python           # only asked when there is no Python at all
         PYVENV          = & $yn $c.Python
@@ -166,7 +167,7 @@ function Get-InstallPlan {
         if ($c.Nsfw) { $s += '- NSFW wallpapers are added too' }
     }
     $progs = @()
-    if ($c.Matugen) { $progs += 'matugen (and Rust if needed)' }
+    if ($c.Matugen) { $progs += 'matugen (and Rust and the C++ Build Tools if needed)' }
     if ($c.Ahk) { $progs += 'AutoHotkey v2' }
     if ($c.Python) { $progs += 'Python and the PyQt6 environment' }
     if ($c.FilePilot) { $progs += 'File Pilot' }
@@ -700,7 +701,7 @@ function New-ProgramsPage($facts) {
         Add-Child $body (New-Text $note $false $null 22)
         $c[$key] = $box
     }
-    & $row 'Matugen' 'matugen (required for the colour theming)' 'Built from source with Rust (cargo); Rust is installed first if it is missing. A few minutes, and the Rust installer may offer the Visual Studio C++ Build Tools.' $facts.Matugen (-not $facts.Cargo) $true
+    & $row 'Matugen' 'matugen (required for the colour theming)' 'Built from source with Rust (cargo); Rust and the Visual Studio C++ Build Tools (a few GB, Windows asks for permission) are installed first if they are missing. A few minutes.' $facts.Matugen (-not $facts.Cargo) $true
     & $row 'Ahk' 'AutoHotkey v2 (keyboard shortcuts)' 'Needed for Win+Shift+W (random wallpaper) and Win+W (picker).' $facts.Ahk $true $true
     & $row 'Python' 'Python and PyQt6 (wallpaper picker and thumbnails)' 'Python 3.13 if you have none (per user), plus a private environment with PyQt6 (about 100 MB); nothing changes in your own Python.' $facts.Python (-not $facts.PythonBase) $true
     & $row 'FilePilot' 'File Pilot (optional)' 'A fast third-party file manager (proprietary, free during its beta). Wallpaper-changer works without it.' $facts.FilePilot $true $false

@@ -84,7 +84,7 @@ try {
         $failed = @(Wait-WcPatcherJobs @($matugenJob))
         $matugenJob = $null
         if ($failed.Count -gt 0) { Write-Warning 'matugen failed; patchers that read its output may fall back or fail.' }
-        if (Test-Path -LiteralPath (Join-Path $appData 'Code\User\settings.json')) { $jobs.Add((Start-WcPatcherJob -Label 'vscode' -Script (Join-Path $patchers 'VscodePatcher.ps1') -Arguments $a)) }
+        if (Test-Path -LiteralPath (Join-Path $appData 'Code')) { $jobs.Add((Start-WcPatcherJob -Label 'vscode' -Script (Join-Path $patchers 'VscodePatcher.ps1') -Arguments $a)) }
         if (Get-SourceGitDir) { $jobs.Add((Start-WcPatcherJob -Label 'sourcegit' -Script (Join-Path $patchers 'SourceGitPatcher.ps1') -Arguments $a)) }
 
         $failed += @(Wait-WcPatcherJobs $jobs.ToArray())

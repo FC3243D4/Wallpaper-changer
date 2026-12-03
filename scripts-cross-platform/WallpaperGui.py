@@ -1891,16 +1891,23 @@ class WallpaperApp(QMainWindow):
             return
         # relative to the aspect folder, e.g. "series\\file.png"
         rel_path = os.path.relpath(path, self.wall_dir)
-        cmd = [shell, "-NoProfile", "-WindowStyle", "Hidden", "-File", APPLY_SCRIPT, "-Wallpaper", rel_path]
+        cmd = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+               "-File", APPLY_SCRIPT, "-Wallpaper", rel_path]
+        log_path = os.path.join(WC_ROOT, "apply.log")
+
+        try:
+            with open(log_path, "wb") as log:
+                subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    creationflags=_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                    close_fds=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "Error", f"Could not start PowerShell:\n{exc}")
+            return
 
         self.hide()
         self.close()
         QApplication.processEvents()
-        try:
-            # detached: the apply + theme refresh keeps running after the GUI is gone
-            subprocess.Popen(cmd, creationflags=_DETACHED, close_fds=True)
-        except OSError as exc:
-            print(f"Could not start {APPLY_SCRIPT}: {exc}", file=sys.stderr)
         QApplication.quit()
 
 

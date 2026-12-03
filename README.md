@@ -10,17 +10,56 @@ chmod +x Install-Linux.sh
 ```
 Any dependency will be checked by the script and it will inform you if there are missing ones
 
+### Graphical installer
+Prefer a window over the terminal questions? Run
+```
+python3 Install-Linux-GUI.py
+```
+It first installs PyQt6 if it is missing (with the same package manager layer the installer uses). The administrator password is asked in your desktop's own authentication dialog (polkit), so no terminal is needed; without polkit it falls back to `sudo` in the terminal. It then opens a wizard: existing files, wallpaper source (bundled, your own folder or a git repo), aspect ratios (pre-ticked to match your connected displays) and the extras. It then runs the same `Install-Linux.sh` and answers its questions for you; a `sudo` password or any question it did not expect shows up as a dialog. The wizard also covers `--update-scripts`, `--update-wallpapers`, `--thumbnails` and `--zen-hotreload`.
+
+The terminal installer is unchanged. Its questions can also be answered in advance with `WC_ANSWER_<KEY>` variables (see `./Install-Linux.sh --help`), for example `WC_ANSWER_RATIOS="16-9 21-9" WC_ANSWER_NSFW=n ./Install-Linux.sh --install`; anything not preset is asked as usual.
+
 To ensure the script works at its best please remember to configure [matugen](https://github.com/InioX/matugen) on your system
 
 ## Windows
- - Make sure you installed [wallpaper engine through steam](https://store.steampowered.com/app/431960/Wallpaper_Engine/) on your C drive, if not the script will fail
- - If you also walt to use the hotkey to run the script be sure to have [autohotkey](https://www.autohotkey.com/) installed
- - Go into the folder where you cloned the repo
- - Open a cmd windows there and run 
-   ```
-   powershell.exe -ExecutionPolicy Bypass -File .\install-Windows.ps1
-   ```
- - Next either start manually the hotkey by going into Documents\wallpaperScripts and double click on it or logout and login again and it will start automatically
+Requirements:
+ - [PowerShell 7](https://github.com/PowerShell/PowerShell) (`winget install Microsoft.PowerShell`) - the scripts run in `pwsh`, not the built-in Windows PowerShell 5.1
+ - [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/) - found automatically in any Steam library on any drive (or set `wallpaperEngineExe` in `config.json`)
+ - [matugen](https://github.com/InioX/matugen) for the theming. Upstream has no Windows binary, so it is built with Rust: the installer checks for it and, if you agree, runs `cargo install matugen --locked` (installing Rust via winget first when needed)
+ - optional: [File Pilot](https://filepilot.tech) (the installer offers it via winget; proprietary, free during its beta), [OpenRGB](https://openrgb.org/) for RGB, [AutoHotkey v2](https://www.autohotkey.com/) for the keyboard shortcuts (the installer offers it via winget), Python 3.9+ with PyQt6 for the wallpaper picker GUI and thumbnails (the installer finds a working Python - the Microsoft Store `python.exe` stub is skipped - or offers to install one with winget, then creates a private virtual environment with PyQt6 in it; nothing is changed in your system Python)
+
+Install - from the repo root (works from `powershell.exe` too: the installer re-launches itself in PowerShell 7 and offers to install it):
+```
+powershell.exe -ExecutionPolicy Bypass -File .\install-Windows.ps1
+```
+### Graphical installer
+Prefer a window over the terminal questions? Double-click `Install-Windows-GUI.cmd` (or run `Install-Windows-GUI.ps1`). If PowerShell 7 is missing it offers to install it with winget first (a normal Windows permission prompt, no terminal needed), then opens a wizard: what was found on your PC, the wallpaper source and aspect ratios (pre-ticked to match your connected monitors), which programs to install, and the extras (cache, shortcuts, OpenRGB task). It then runs the same `install-Windows.ps1` in a hidden PowerShell and answers its questions for you; anything it did not expect shows up as a dialog.
+
+The terminal installer is unchanged. Its questions can also be answered in advance with `WC_ANSWER_<KEY>` environment variables (`RUST`, `MATUGEN`, `FILEPILOT`, `AUTOHOTKEY`, `PYTHON`, `PYVENV`, `SYNC_WALLPAPERS`, `NSFW`, `BUILD_CACHE`, `CACHE_WATCHER` = `y` or `n`; see the notes in `install-Windows.ps1`); unset ones are asked as usual.
+
+### Terminal installer
+The installer asks which aspect ratios to install (arrow keys + space; the ratios of your connected monitors and your previous choice are pre-ticked); skip the question with `-AspectRatios 16-9,21-9` or `-AllAspectRatios`. Folders already on disk are never deleted. `-Yes` answers yes to the dependency prompts, `-NonInteractive` only reports what is missing. Wallpapers are taken from a `wallpapers` folder next to the installer, or - like on Linux - from the bundled `wallpapersDefaultInstall/windows` if there is none (it needs the same `sfw/<aspect-ratio>/...` layout as the Linux one). Everything lands in `%LOCALAPPDATA%\WallpaperChanger`; re-running updates the scripts and keeps `config.json` and the caches. Wallpapers go in `%USERPROFILE%\Pictures\wallpapers\<aspect-ratio>\` (16-9, 21-9, ...), same layout as on Linux.
+
+# Usage on Windows
+
+```
+pwsh -File "$env:LOCALAPPDATA\WallpaperChanger\setRandomWallpaper-WE.ps1"                 # random wallpaper + theme refresh
+pwsh -File ... setRandomWallpaper-WE.ps1 -Filter Sfw                                        # or Nsfw (also: setRandomWallpaper-WE-SFW/NSFW.ps1)
+pwsh -File ... setRandomWallpaper-WE.ps1 -Wallpaper 'series\image.png'                      # a specific one, on every monitor
+pwsh -File ... ThemeRefresher.ps1 -Mode Full|Softrun|Rgb                                    # re-theme from the current wallpaper only
+python "$env:LOCALAPPDATA\WallpaperChanger\WallpaperGui.py"                                # picker GUI (same file as on Linux)
+```
+Keyboard shortcuts (AutoHotkey v2, started at login by the installer): `Win+Shift+W` random wallpaper, `Win+Ctrl+Shift+W` random SFW, `Win+Shift+Alt+W` random NSFW, `Win+W` picker GUI (press again to close it). Presses while a run is still in progress are ignored, and a failed run shows a notification. `Win+W` replaces Windows' Widgets shortcut while the script runs; the bindings are in the HOTKEYS block of `wallpaperHotkey.ahk`.
+
+`ThemeRefresher.ps1` mirrors the Linux modes: `Full` closes the apps that cache their theme (VS Code, Vesktop, Ferdium, SourceGit, Thunderbird/Betterbird, Spotify via Spicetify), patches everything in parallel and relaunches only the apps that were running; `Softrun` never closes anything; `Rgb` only recolors RGB. Only apps that are installed are touched: VS Code, Vesktop, Ferdium icons, SourceGit, Firefox, Zen, Thunderbird/Betterbird and Spicetify (via the same matugen templates as on Linux). The system accent color is left to Wallpaper Engine.
+
+**Thumbnail and color caches.** The picker makes thumbnails as you scroll and the theme refresh computes a wallpaper's accent color the first time it is used, so everything works without any setup. To have it all ready ahead of time (like `GenerateWallpaperThumbnails.sh` on Linux), run `pwsh -File "$env:LOCALAPPDATA\WallpaperChanger\Build-WallpaperCache.ps1"` - parallel and incremental, so re-running only touches new or changed wallpapers (`-Ratios 16-9,21-9`, `-NoColors`, `-NoThumbnails`, `-Force`). The random picker also keeps a per-ratio list of your wallpapers (`cache\\wallpaper-lists`); it validates itself against the folders' modification times, so added, deleted or renamed wallpapers are noticed on the next run even without a watcher, and the watcher simply keeps it warm. With `-Watch` it stays running and, a few seconds after the wallpaper folder stops changing, refreshes the lists, the accent colors and the thumbnails (changes that happen while a pass is running are queued, not lost), the equivalent of the Linux systemd path watcher; the installer can set that up as a hidden login item (`-CacheWatcher`, or answer yes when asked; `-BuildCache` builds immediately, `-NoCache` skips all of this). Thumbnails need Python with PyQt6; colors need matugen only as a fallback for very dark wallpapers. If matugen is missing, a dark wallpaper no longer aborts the theme refresh: its dominant color is brightened, or the last accent is kept (else a default blue), and such fallback colors are never cached, so the real color is computed once matugen is installed. If the picker cannot start because PyQt6 is missing, it says so in a message box instead of failing silently. Caches live in `%LOCALAPPDATA%\WallpaperChanger\cache` and `clearCache-Windows.ps1 -All` wipes them.
+
+Settings live in `%LOCALAPPDATA%\WallpaperChanger\config.json`: `wallpaperDir`, `wallpaperEngineExe`, `wallpaperEngineAutoStart` (start Wallpaper Engine first if it is not running, default on) and `wallpaperEngineSettleSeconds` (pause after it appears, default 3), `openRgbExe`, `openRgbPort`, `rgbEnabled`, `refreshMode` (`Full` | `Softrun` | `Rgb` | `None`, what runs after a wallpaper change), and `pythonExe` / `pythonwExe` / `pwshExe` (set by the installer; the hotkeys use exactly these interpreters). The picker's Python packages are listed in `scripts-cross-platform/requirements.txt`, which the Windows installer feeds to pip; on Linux use your distro's `python-pyqt6` / `python3-pyqt6` package or `pip install -r scripts-cross-platform/requirements.txt`.
+
+**RGB and administrator rights.** Some hardware (e.g. Corsair RAM) needs OpenRGB to run elevated. Run `pwsh -File "$env:LOCALAPPDATA\WallpaperChanger\Register-OpenRgbServer.ps1"` once: it registers a scheduled task that starts the OpenRGB *server* elevated at logon, and the scripts then talk to it as a normal user - no UAC prompt per wallpaper change, and nothing user-writable ever runs with admin rights. Without the task, the scripts fall back to launching OpenRGB elevated each time (one UAC prompt).
+
+Not ported (no Windows counterpart): GTK/KDE theming, the icon theme, tray-icon patching, Waybar and Hyprland layout preservation.
 
 # Usage on Linux
 

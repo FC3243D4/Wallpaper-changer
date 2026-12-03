@@ -1,95 +1,233 @@
-# Windows Wallpaper Engine Installation Script
+<#
+.SYNOPSIS
+  Installs the Windows side of Wallpaper-changer (Wallpaper Engine + theming pipeline).
 
-# Check if Wallpaper Engine is installed
-$wallpaperEnginePath = "C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine"
+.DESCRIPTION
+  Run from the repo root:
+      powershell.exe -ExecutionPolicy Bypass -File .\install-Windows.ps1
+  (it re-launches itself in PowerShell 7 and offers to install it with winget if needed)
 
-if (-not (Test-Path $wallpaperEnginePath)) {
-    Write-Host "ERROR: Wallpaper Engine is not installed." -ForegroundColor Red
-    Write-Host "Please install Wallpaper Engine from Steam before running this script."
-    exit 1
+  Installs to %LOCALAPPDATA%\WallpaperChanger (scripts, matugen templates, GUI,
+  config.json, caches). Re-running updates the scripts and keeps config.json
+  and the caches.
+
+.PARAMETER InstallDir          Where to install (default %LOCALAPPDATA%\WallpaperChanger).
+.PARAMETER WallpaperDir        Wallpaper library (default %USERPROFILE%\Pictures\wallpapers).
+.PARAMETER SkipWallpapers      Don't copy/sync the repo's bundled wallpapers.
+.PARAMETER IncludeNsfw         Also sync the bundled NSFW wallpapers (files named nsfw-*). Without it you are asked.
+.PARAMETER AspectRatios        Only install these aspect-ratio folders, e.g. -AspectRatios 16-9,21-9 (skips the checklist).
+.PARAMETER AllAspectRatios     Install every aspect ratio the repo has (skips the checklist).
+.PARAMETER BuildCache          Pre-generate thumbnails and accent colors right away (otherwise you are asked).
+.PARAMETER CacheWatcher        Keep those caches up to date in the background from login (otherwise you are asked).
+.PARAMETER NoCache             Skip everything about the thumbnail/color cache.
+.PARAMETER NoStartup           Don't set up the keyboard shortcuts (AutoHotkey Startup shortcut).
+.PARAMETER RegisterOpenRgbServer
+                               Also register the elevated OpenRGB server task (one UAC prompt).
+.PARAMETER Yes                 Answer yes to the dependency prompts (matugen / Rust / File Pilot installs).
+.PARAMETER NonInteractive      Ask nothing and install nothing; only report what is missing.
+
+.NOTES
+  Every question can be answered in advance with an environment variable WC_ANSWER_<KEY>=y|n, which is how
+  Install-Windows-GUI.ps1 drives this script: RUST, MATUGEN, FILEPILOT, AUTOHOTKEY, PYTHON, PYVENV (dependencies),
+  SYNC_WALLPAPERS, NSFW, BUILD_CACHE, CACHE_WATCHER. Unset ones are asked as usual.
+#>
+[CmdletBinding()]
+param(
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'WallpaperChanger'),
+    [string]$WallpaperDir = (Join-Path $env:USERPROFILE 'Pictures\wallpapers'),
+    [switch]$SkipWallpapers,
+    [switch]$IncludeNsfw,
+    [string[]]$AspectRatios,
+    [switch]$AllAspectRatios,
+    [switch]$BuildCache,
+    [switch]$CacheWatcher,
+    [switch]$NoCache,
+    [switch]$NoStartup,
+    [switch]$RegisterOpenRgbServer,
+    [switch]$Yes,
+    [switch]$NonInteractive
+)
+
+# --- PowerShell 7 guard ----------------------------------------------------------
+# This file must stay parseable by Windows PowerShell 5.1 (so `powershell.exe -File install-Windows.ps1`
+# works): no #Requires line, no 7-only syntax above this point. It re-launches itself in pwsh.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    $pwshExe = $null
+    $found = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($found) { $pwshExe = $found.Source }
+    if (-not $pwshExe) {
+        $winget = Get-Command winget -ErrorAction SilentlyContinue
+        $ask = $false
+        if ($winget -and -not $NonInteractive) {
+            $ask = $Yes -or ((Read-Host 'PowerShell 7 is required. Install it with winget now? (y/N)') -match '^(y|yes)$')
+        }
+        if ($ask) {
+            & $winget.Source install --id Microsoft.PowerShell --exact --accept-package-agreements --accept-source-agreements
+            $candidate = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+            if (Test-Path $candidate) { $pwshExe = $candidate }
+        }
+    }
+    if (-not $pwshExe) { Write-Host 'PowerShell 7 is required: winget install Microsoft.PowerShell' -ForegroundColor Red; exit 1 }
+    $fwd = @()
+    foreach ($k in $PSBoundParameters.Keys) {
+        $v = $PSBoundParameters[$k]
+        if ($v -is [System.Management.Automation.SwitchParameter]) { if ($v.IsPresent) { $fwd += "-$k" } }
+        elseif ($v -is [array]) { $fwd += "-$k"; $fwd += ($v -join ',') }
+        else { $fwd += "-$k"; $fwd += [string]$v }
+    }
+    & $pwshExe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @fwd
+    exit $LASTEXITCODE
 }
 
-Write-Host "Wallpaper Engine found. Proceeding with installation..." -ForegroundColor Green
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows) { throw 'This installer is for Windows. Use Install-Linux.sh on Linux.' }
 
-# Copy script-windows to wallpaperScripts
-$sourceScripts = ".\script-windows"
-$destScripts = "$env:USERPROFILE\Documents\wallpaperScripts"
+$repo = $PSScriptRoot
+$srcScripts = Join-Path $repo 'scripts-windows'
+$srcSvg = Join-Path $repo 'scripts-linux\themeRefresherSupportScripts\svg'
+$srcGui = Join-Path $repo 'scripts-cross-platform\WallpaperGui.py'
+$srcReq = Join-Path $repo 'scripts-cross-platform\requirements.txt'
+foreach ($p in $srcScripts, $srcSvg, $srcGui) { if (-not (Test-Path -LiteralPath $p)) { throw "Missing in repo: $p (run this from the repo root)" } }
 
-if (-not (Test-Path $destScripts)) {
-    New-Item -ItemType Directory -Path $destScripts -Force | Out-Null
-    Write-Host "Directory created at $destScripts" -ForegroundColor Green
+function Write-Step([string]$Text) { Write-Host $Text -ForegroundColor Green }
+function Write-Warn([string]$Text) { Write-Host $Text -ForegroundColor Yellow }
+
+function Invoke-Robocopy {
+    # robocopy exit codes 0-7 are success variants, 8+ are failures.
+    param([string]$From, [string]$To, [string[]]$Options)
+    & robocopy.exe $From $To @Options /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE): $From -> $To" }
 }
 
-Copy-Item -Path "$sourceScripts\clearCache-Windows.ps1" -Destination $destScripts -Recurse -Force
-Copy-Item -Path "$sourceScripts\getDominantColor.ps1" -Destination $destScripts -Recurse -Force
-Copy-Item -Path "$sourceScripts\setRandomWallpaper-WE.ps1" -Destination $destScripts -Recurse -Force
-Copy-Item -Path "$sourceScripts\wallpaperHotkey.ahk" -Destination $destScripts -Recurse -Force
-Write-Host "Contents of script-windows copied to $destScripts" -ForegroundColor Green
+# --- 1. install the scripts ------------------------------------------------------
+New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+Invoke-Robocopy $srcScripts $InstallDir @('/E')                         # no purge: keeps config.json + cache
+Invoke-Robocopy $srcSvg (Join-Path $InstallDir 'themeRefresherSupportScripts\svg') @('/MIR')
+Copy-Item -LiteralPath $srcGui -Destination (Join-Path $InstallDir 'WallpaperGui.py') -Force
+if (Test-Path -LiteralPath $srcReq) { Copy-Item -LiteralPath $srcReq -Destination (Join-Path $InstallDir 'requirements.txt') -Force }
+Remove-Item -LiteralPath (Join-Path $InstallDir 'getDominantColor.ps1') -ErrorAction SilentlyContinue   # replaced by ColorChooser.ps1
+Get-ChildItem -LiteralPath $InstallDir -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
+Write-Step "Scripts installed to $InstallDir"
 
-#cretes shortcut to run hotkey listener from login
-$startup = [Environment]::GetFolderPath("Startup")
+# --- 2. config ----------------------------------------------------------------------------
+$env:WALLPAPERCHANGER_HOME = $InstallDir
+Import-Module (Join-Path $InstallDir 'lib\WallpaperChanger.Common.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $InstallDir 'lib\Matugen.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $InstallDir 'lib\Dependencies.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $InstallDir 'lib\InstallerUi.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $InstallDir 'lib\Monitors.psm1') -Force -DisableNameChecking
+$paths = Get-WcPaths
+if (-not (Test-Path -LiteralPath $paths.Config)) {
+    Write-WcFile -Path $paths.Config -Content ([ordered]@{ wallpaperDir = $WallpaperDir; refreshMode = 'Full' } | ConvertTo-Json)
+    Write-Step "Created $($paths.Config)"
+}
+Set-WcConfigValue -Name pwshExe -Value (Get-Process -Id $PID).Path        # the hotkeys use exactly this PowerShell
+$cfg = Get-WcConfig
+$WallpaperDir = $cfg.wallpaperDir
 
-$source = "$destScripts\wallpaperHotkey.ahk"
-$dest   = Join-Path $startup "wallpaperHotkey.ahk"
+# --- 3. dependency report ---------------------------------------------------------------
+$we = Get-WallpaperEngineExe -Refresh
+if ($we) { Write-Step "Wallpaper Engine: $we" }
+else { Write-Warn "Wallpaper Engine was not found (Steam libraries on every drive, uninstall entry and running processes were checked). Start it once and re-run this installer, or set 'wallpaperEngineExe' in $($paths.Config)." }
 
-cmd /c mklink /H "$dest" "$source"
+# matugen is required: offer to build it with cargo (installing Rust first if needed).
+$null = Install-Matugen -Yes:$Yes -NonInteractive:$NonInteractive
 
-# Check and create Pictures folder
-$picturesPath = "$env:USERPROFILE\Pictures"
-$wallpapersPath = "$picturesPath\wallpapers"
-$cachePath = "$env:LOCALAPPDATA\wallpaper_cache.json"
+$openRgb = Get-OpenRgbExe
+if ($openRgb) { Write-Step "OpenRGB: $openRgb" } else { Write-Warn 'OpenRGB not found - RGB sync will be skipped (https://openrgb.org).' }
 
-if ((Test-Path ".\wallpapers")) {
+# File Pilot and AutoHotkey (keyboard shortcuts) are optional.
+$null = Install-FilePilot -Yes:$Yes -NonInteractive:$NonInteractive
+$ahk = Install-AutoHotkey -Yes:$Yes -NonInteractive:$NonInteractive
 
-    $copyWallpapers = Read-Host "Do you want to copy this repo's wallpapers? (y/n)"
+# Python + PyQt6 (picker GUI, thumbnails): detected, and offered as winget Python + a private venv.
+$null = Install-PythonEnv -Yes:$Yes -NonInteractive:$NonInteractive
 
-    if ($copyWallpapers -ne 'y') {
-    Write-Host "Skipping wallpaper copy. Please ensure you have wallpapers in $wallpapersPath for the script to work." -ForegroundColor Yellow
-    } else {
-        Write-Host "Preparing to copy wallpapers..." -ForegroundColor Green
+# --- 4. wallpapers ---------------------------------------------------------------------------
+# Same sync rules as `Install-Linux.sh --update-wallpapers`, scoped to the wallpaper folder
+# only: SFW folders are mirrored (files named nsfw-* are never touched), NSFW files are only
+# ever added. Like the Linux installer you pick which aspect ratios to install; the ratios of
+# your connected monitors (and your previous choice) are pre-ticked.
+# Source: .\wallpapers if you have one, otherwise the bundled Windows defaults in
+# wallpapersDefaultInstall\windows (the Linux installer does the same with
+# wallpapersDefaultInstall/linux).
+$srcInfo = Get-WallpaperSourceInfo -Repo $repo
+$wallSrc = $srcInfo.Path
+if ($srcInfo.UsingDefault -and -not $SkipWallpapers) { Write-Warn 'No .\wallpapers folder found - using the bundled wallpapersDefaultInstall\windows instead.' }
+if ($srcInfo.Candidate -and -not $wallSrc -and -not $SkipWallpapers) { Write-Warn "$($srcInfo.Candidate) is not in the expected layout yet (sfw\<aspect-ratio>\<series>\<files>). Put your wallpapers in .\wallpapers, or directly into $WallpaperDir\<aspect-ratio>\." }
+if ($wallSrc -and -not $SkipWallpapers -and -not $NonInteractive) {
+    # -Yes deliberately does not cover this one: the sync deletes files.
+    if (Confirm-Choice "Sync this repo's wallpapers into ${WallpaperDir}? Existing SFW files not in the repo are removed from the ratio folders you pick" -Key SYNC_WALLPAPERS) {
+        $sfwRoot = Join-Path $wallSrc 'sfw'
+        $nsfwRoot = Join-Path $wallSrc 'nsfw'
+        $available = @(Get-ChildItem -LiteralPath $sfwRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        if ($available.Count -eq 0) { Write-Warn "No aspect-ratio folders found in $sfwRoot." }
+        else {
+            $withNsfw = [bool]$IncludeNsfw
+            if (-not $withNsfw -and (Test-Path -LiteralPath $nsfwRoot)) { $withNsfw = Confirm-Choice 'Also copy the NSFW wallpapers?' -Key NSFW }
 
-        if (-not (Test-Path $picturesPath)) {
-            New-Item -ItemType Directory -Path $picturesPath -Force | Out-Null
-            Write-Host "Pictures folder created." -ForegroundColor Green
-        } else {
-            $picturesCont = @(Get-ChildItem -Path $picturesPath -ErrorAction SilentlyContinue)
-            if ($picturesCont.Count -gt 0) {
-                $confirm = Read-Host "Pictures folder is not empty. Delete contents? (y/n)"
-                if ($confirm -eq 'y') {
-                    Remove-Item -Path "$picturesPath\*" -Recurse -Force
-                    Write-Host "Pictures folder cleared." -ForegroundColor Green
-                } else {
-                    Write-Host "Operation cancelled by user." -ForegroundColor Yellow
-                    exit 0
+            $sugg = Get-SuggestedAspectRatios -Available $available -Previous @($cfg.aspectRatios)    # connected monitors + previous choice
+            if ($sugg.Detected.Count -gt 0) { Write-Host ("Connected displays: {0} (these ratios are pre-ticked)" -f ($sugg.Detected -join ', ')) }
+            $requested = @($AspectRatios | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ })
+            $chosen = @(Select-AspectRatios -Available $available -Requested $requested -All:$AllAspectRatios -Suggested $sugg.Suggested)
+            Set-WcConfigValue -Name aspectRatios -Value $chosen
+
+            foreach ($ratio in $chosen) {
+                Invoke-Robocopy (Join-Path $sfwRoot $ratio) (Join-Path $WallpaperDir $ratio) @('/MIR', '/XF', 'nsfw-*')
+                Write-Step "Synced $ratio wallpapers."
+                if ($withNsfw -and (Test-Path -LiteralPath (Join-Path $nsfwRoot $ratio))) {
+                    Invoke-Robocopy (Join-Path $nsfwRoot $ratio) (Join-Path $WallpaperDir $ratio) @('/E')
+                    Write-Step "Added NSFW $ratio wallpapers."
                 }
             }
+            $skipped = @($available | Where-Object { $_ -notin $chosen })
+            if ($skipped.Count -gt 0) { Write-Host "Not installed: $($skipped -join ', '). Re-run the installer to add them later (folders already on disk are never deleted)." }
+            & (Join-Path $InstallDir 'clearCache-Windows.ps1') | Out-Null      # make the changer see the new files
         }
     }
+    else { Write-Warn "Skipping wallpaper sync. Put your wallpapers in $WallpaperDir\<aspect-ratio>\ (16-9, 21-9, 32-9, 16-10 ...)." }
+}
 
-    # Ask about NSFW wallpapers
-    $includeNSFW = Read-Host "Include NSFW wallpapers? (y/n)"
-
-    # Copy wallpaper folders
-    $aspectRatios = @("16-9", "32-9", "16-10", "21-9")
-    foreach ($ratio in $aspectRatios) {
-        $source = ".\wallpapers\sfw\$ratio"
-        if (Test-Path $source) {
-            Copy-Item -Path $source -Destination "$wallpapersPath\$ratio" -Recurse -Force
-            Write-Host "Copied $ratio wallpapers." -ForegroundColor Green
-        }
-        if($includeNSFW -eq 'y') {
-            $nsfwSource = ".\wallpapers\nsfw\$ratio"
-            if (Test-Path $nsfwSource) {
-                Copy-Item -Path $nsfwSource -Destination "$wallpapersPath\$ratio\" -Recurse -Force
-                Copy-Item -Path "$sourceScripts\setRandomWallpaper-WE-NSFW.ps1" -Destination $destScripts -Recurse -Force
-                Copy-Item -Path "$sourceScripts\setRandomWallpaper-WE-SFW.ps1" -Destination $destScripts -Recurse -Force
-                Write-Host "Copied NSFW $ratio wallpapers. and extra scripts." -ForegroundColor Green
-            }
-        }
-    }
-    Write-Host "Wallpapers copied to $wallpapersPath, on the script's first run they will be cached in $cachePath, if you ever want to regenerate the cache, delete $cachePath manually or using the script in $destScripts and run the script again." -ForegroundColor Green
-    if($includeNSFW -eq 'y') {
-        Write-Host "If you want to only use sfw or nsfw wallpapers, you can use the dedicated scripts in $destScripts to do so." -ForegroundColor Green
+# --- 4b. thumbnail + accent-color cache ---------------------------------------------------------
+# Both fill themselves lazily; this does it ahead of time (like GenerateWallpaperThumbnails.sh on
+# Linux) and can keep doing it when the wallpaper folder changes (like the systemd path watcher).
+$haveWalls = (Test-Path -LiteralPath $WallpaperDir) -and (@(Get-ChildItem -LiteralPath $WallpaperDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+-\d+$' }).Count -gt 0)
+if ($haveWalls -and -not $NoCache) {
+    $cacheScript = Join-Path $InstallDir 'Build-WallpaperCache.ps1'
+    $buildNow = $BuildCache -or (Confirm-Choice 'Pre-generate wallpaper thumbnails and accent colors now? (one-time, a few minutes for a big library; the picker opens instantly afterwards)' -Key BUILD_CACHE -Yes:$Yes -NonInteractive:$NonInteractive)
+    if ($buildNow) { & $cacheScript }
+    # A resident background process is opt-in: -Yes does not cover it.
+    $watch = $CacheWatcher -or (Confirm-Choice 'Keep them up to date automatically? (a small hidden PowerShell process started at login, idle until the wallpaper folder changes)' -Key CACHE_WATCHER -NonInteractive:$NonInteractive)
+    if ($watch) {
+        $pwshExe = (Get-Process -Id $PID).Path
+        $null = New-StartupShortcut -Name 'WallpaperChanger Cache Watcher' -Target $pwshExe -Hidden -WorkingDirectory $InstallDir `
+            -Arguments ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $cacheScript + '" -Watch -Quiet')
+        Start-Process -FilePath $pwshExe -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $cacheScript + '" -Watch -Quiet')
+        Write-Step 'Cache watcher is running and will start at every login.'
     }
 }
-Write-Host "Installation complete! Now add your wallpapers to $wallpapersPath in folders named after their aspect ratios for example: 16-9, 21-9, etc." -ForegroundColor Green
+
+# --- 5. hotkeys -----------------------------------------------------------------------------------
+# AutoHotkey v2 script + a Startup shortcut that launches it with the v2 interpreter at every login.
+$startup = [Environment]::GetFolderPath('Startup')
+$hotkeyScript = Join-Path $InstallDir 'wallpaperHotkey.ahk'
+foreach ($line in (Remove-LegacyHotkey -StartupDir $startup -KeepScript $hotkeyScript)) { Write-Step "Old Ctrl+Alt+W hotkey: $line" }
+
+if (-not $NoStartup) {
+    if ($ahk) {
+        # explicit v2 interpreter: no dependence on the .ahk file association
+        $null = New-StartupShortcut -Name 'WallpaperChanger Hotkeys' -Target $ahk -Arguments ('"' + $hotkeyScript + '"') -WorkingDirectory $InstallDir
+        Start-Process -FilePath $ahk -ArgumentList ('"' + $hotkeyScript + '"') -WorkingDirectory $InstallDir
+        Write-Step 'Hotkeys are active now and start at every login: Win+Shift+W random, Win+Ctrl+Shift+W SFW, Win+Shift+Alt+W NSFW, Win+W picker.'
+    }
+    else { Write-Warn 'AutoHotkey v2 is not installed, so no keyboard shortcuts were set up. Re-run this installer and accept the AutoHotkey prompt (or use -Yes).' }
+}
+
+# --- 6. OpenRGB server --------------------------------------------------------------------------
+if ($RegisterOpenRgbServer) { & (Join-Path $InstallDir 'Register-OpenRgbServer.ps1') }
+elseif ($openRgb) { Write-Warn "RGB tip: run  pwsh -File `"$InstallDir\Register-OpenRgbServer.ps1`"  once to run OpenRGB elevated at logon, so wallpaper changes need no UAC prompt." }
+
+$legacyDir = Join-Path $env:USERPROFILE 'Documents\wallpaperScripts'
+if (Test-Path -LiteralPath $legacyDir) { Write-Warn "The old install in $legacyDir is no longer used - delete it when you like." }
+
+Write-Step "`nDone. Try it:  pwsh -File `"$InstallDir\setRandomWallpaper-WE.ps1`""

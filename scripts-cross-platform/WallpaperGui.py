@@ -4,7 +4,7 @@
 Usage: WallpaperGui.py [ASPECT_FOLDER]     e.g. WallpaperGui.py 21-9
 
 Without an argument the folder to browse is chosen with
-~/.config/WallpaperChanger/AspectRatioChecker.sh from the resolution of the
+~/.config/WallpaperChanger/AspectRatioChecker.sh (AspectRatioChecker.ps1 on Windows) from the resolution of the
 monitor the window opens on (focused Hyprland monitor, else the screen under
 the cursor).
 """
@@ -13,6 +13,7 @@ import json
 import os
 import random
 import re
+import shutil
 import sys
 import sqlite3
 import subprocess
@@ -22,9 +23,47 @@ from contextlib import closing
 from functools import lru_cache
 from itertools import groupby
 
+
+def _report_missing_qt(exc):
+    """Tell the user PyQt6 is missing in a way they will actually see.
+
+    On Windows the picker normally runs under pythonw (no console), where a plain ImportError
+    would vanish without a trace, so show a native message box. Elsewhere print to stderr and
+    send a desktop notification when notify-send is available (the picker is usually started
+    from a keybinding, where stderr is not visible either)."""
+    msg = ("The wallpaper picker needs PyQt6, which could not be loaded:\n\n"
+           f"{exc}\n\n"
+           "Re-run the installer (it can set Python and PyQt6 up for you), or run:\n"
+           f"    \"{sys.executable}\" -m pip install PyQt6")
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, "Wallpaper Changer", 0x10)   # MB_ICONERROR
+            return
+        except Exception:
+            pass
+    print(msg, file=sys.stderr)
+    if shutil.which("notify-send"):
+        try:
+            subprocess.run(["notify-send", "-u", "critical", "Wallpaper Changer",
+                            "The wallpaper picker needs PyQt6 (pip install PyQt6 / your distro's python-pyqt6 package)."],
+                           timeout=5)
+        except Exception:
+            pass
+
+
+try:
+    import PyQt6.QtCore, PyQt6.QtGui, PyQt6.QtWidgets      # noqa: F401  (fail early, with a readable message)
+except ImportError as _qt_error:
+    if __name__ == "__main__":
+        _report_missing_qt(_qt_error)
+        sys.exit(1)
+    raise                                                   # imported as a module: let the caller decide
+
 from PyQt6.QtCore import (
     Qt, QSize, QLoggingCategory, QTimer, QThread, QThreadPool, QRunnable,
-    QObject, QAbstractListModel, QModelIndex, QSettings, pyqtSignal, pyqtSlot
+    QObject, QAbstractListModel, QModelIndex, QSettings, pyqtSignal, pyqtSlot,
+    QPropertyAnimation, QEasingCurve
 )
 from PyQt6.QtGui import (
     QPixmap, QIcon, QImage, QImageReader, QKeySequence, QShortcut,
@@ -51,7 +90,72 @@ THUMB_WIDTH_MAX = 520                 # never allow them to get tiny
 THUMB_WIDTH_DEFAULT = 280
 BLUR_DIVISOR = 20                     # NSFW blur strength (bigger = blurrier)
 
-ASPECT_SCRIPT = os.path.expanduser("~/.config/WallpaperChanger/AspectRatioChecker.sh")
+# --- Platform layer --------------------------------------------------------
+# Linux keeps using the bash scripts in ~/.config/WallpaperChanger. On Windows the
+# PowerShell port lives in %LOCALAPPDATA%\WallpaperChanger (override with the
+# WALLPAPERCHANGER_HOME environment variable), and so do the config, the
+# thumbnail cache and the database.
+IS_WINDOWS = sys.platform == "win32"
+# Windows: run helper processes without flashing a console window
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+_DETACHED = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+             | _NO_WINDOW) if IS_WINDOWS else 0
+
+if IS_WINDOWS:
+    WC_ROOT = os.environ.get("WALLPAPERCHANGER_HOME") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local"), "WallpaperChanger")
+    ASPECT_SCRIPT = os.path.join(WC_ROOT, "AspectRatioChecker.ps1")
+    APPLY_SCRIPT = os.path.join(WC_ROOT, "setRandomWallpaper-WE.ps1")
+else:
+    WC_ROOT = os.path.expanduser("~/.config/WallpaperChanger")
+    ASPECT_SCRIPT = os.path.join(WC_ROOT, "AspectRatioChecker.sh")
+    APPLY_SCRIPT = None
+
+
+def default_wallpaper_dir():
+    """Wallpaper library: Windows reads wallpaperDir from config.json (shared with
+    the PowerShell scripts); Linux uses ~/Pictures/wallpapers."""
+    if IS_WINDOWS:
+        try:
+            with open(os.path.join(WC_ROOT, "config.json"), encoding="utf-8-sig") as fh:
+                configured = json.load(fh).get("wallpaperDir")
+            if configured:
+                return os.path.expandvars(os.path.expanduser(configured))
+        except (OSError, ValueError, AttributeError):
+            pass
+    return os.path.expanduser("~/Pictures/wallpapers")
+
+
+def default_cache_paths():
+    """(thumbnail_dir, database_path)."""
+    if IS_WINDOWS:
+        cache = os.path.join(WC_ROOT, "cache")
+        return os.path.join(cache, "wallpaper-thumbnails"), os.path.join(cache, "wallpaper-changer.db")
+    return (os.path.expanduser("~/.cache/wallpaper-thumbnails"),
+            os.path.expanduser("~/.cache/wallpaper-changer.db"))
+
+
+def find_powershell():
+    return shutil.which("pwsh") or shutil.which("pwsh.exe")
+
+
+def closest_aspect_dir(base_dir, resolution):
+    """Folder under base_dir named W-H whose ratio is closest to 'WIDTHxHEIGHT'
+    (same rule as AspectRatioChecker); used when PowerShell isn't available."""
+    try:
+        w, h = (int(x) for x in resolution.lower().split("x"))
+        actual = w / h
+    except (ValueError, ZeroDivisionError):
+        return None
+    best, best_diff = None, None
+    for name in os.listdir(base_dir):
+        m = re.match(r"^(\d+)-(\d+)", name)
+        if not m or not os.path.isdir(os.path.join(base_dir, name)) or int(m.group(2)) == 0:
+            continue
+        diff = abs(int(m.group(1)) / int(m.group(2)) - actual)
+        if best_diff is None or diff < best_diff:
+            best, best_diff = name, diff
+    return os.path.join(base_dir, best) if best else None
 
 # --- Default window size ---------------------------------------------------
 # Fraction of the monitor's width / height the window opens with, keyed by the
@@ -179,6 +283,19 @@ def load_or_make_thumbnail(src, thumb_path):
     return img
 
 
+def thumbnail_cache_path(cache_dir, wall_dir, pic):
+    """Where the cached thumbnail of `pic` lives. `wall_dir` is the aspect folder being browsed.
+
+    Linux keeps one flat tree (keyed by the path relative to the aspect folder). On Windows each
+    aspect folder gets its own subfolder: 16-9 and 21-9 share file names, so a flat tree would
+    make them overwrite each other's thumbnails (the shape check then regenerates them forever).
+    """
+    rel_path = os.path.relpath(pic, wall_dir)
+    if IS_WINDOWS:
+        return os.path.join(cache_dir, os.path.basename(os.path.normpath(wall_dir)), rel_path + ".jpg")
+    return os.path.join(cache_dir, rel_path + ".jpg")
+
+
 def make_blurred(pixmap, size):
     """Soft blur that keeps the picture's colours and general shapes.
 
@@ -251,20 +368,31 @@ def pick_wall_dir(base_dir, override=None, resolution=None):
     if override and os.path.isdir(os.path.join(base_dir, override)):
         return os.path.join(base_dir, override)
 
-    # 2. the wallpaper changer's own AspectRatioChecker.sh, so the GUI and the
+    # 2. the wallpaper changer's own AspectRatioChecker script, so the GUI and the
     #    applicator always agree on which folder matches a display
     resolution = resolution or detect_screen_resolution()
     if resolution and os.path.isfile(ASPECT_SCRIPT):
-        try:
-            proc = subprocess.run(["bash", ASPECT_SCRIPT, resolution], capture_output=True,
-                                  text=True, timeout=5)
-            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-            if lines:
-                candidate = os.path.normpath(lines[-1])
-                if os.path.isdir(candidate):
-                    return candidate
-        except (OSError, subprocess.SubprocessError):
-            pass
+        if IS_WINDOWS:
+            shell = find_powershell()
+            cmd = [shell, "-NoProfile", "-File", ASPECT_SCRIPT, resolution] if shell else None
+        else:
+            cmd = ["bash", ASPECT_SCRIPT, resolution]
+        if cmd:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15 if IS_WINDOWS else 5,
+                                      creationflags=_NO_WINDOW)
+                lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+                if lines:
+                    candidate = os.path.normpath(lines[-1])
+                    if os.path.isdir(candidate):
+                        return candidate
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if IS_WINDOWS and resolution:
+        # no PowerShell 7 (or the script failed): same ratio rule, done in Python
+        candidate = closest_aspect_dir(base_dir, resolution)
+        if candidate:
+            return candidate
 
     # 3. old behaviour: 16-9, else the first folder
     if os.path.isdir(os.path.join(base_dir, "16-9")):
@@ -333,9 +461,12 @@ class WallpaperScannerWorker(QThread):
         conn = sqlite3.connect(self.db_path)
         try:
             ensure_schema(conn)
-            db_records = dict(conn.execute(
-                "SELECT path, mtime FROM wallpapers WHERE substr(path, 1, ?) = ?",
-                (len(prefix), prefix)))
+            db_records = {
+                path: (mtime, series)
+                for path, mtime, series in conn.execute(
+                    "SELECT path, mtime, series FROM wallpapers WHERE substr(path, 1, ?) = ?",
+                    (len(prefix), prefix))
+            }
 
             disk_paths = set()
             batch_data = []
@@ -343,7 +474,7 @@ class WallpaperScannerWorker(QThread):
             for series, f, full_path, mtime in self._iter_images():
                 disk_paths.add(full_path)
 
-                if db_records.get(full_path) == mtime:
+                if db_records.get(full_path) == (mtime, series):
                     continue
 
                 is_nsfw, characters = parse_wallpaper_name(f)
@@ -577,8 +708,7 @@ class WallpaperModel(QAbstractListModel):
 
     # --- lazy thumbnail loading ---
     def _thumb_path(self, pic):
-        rel_path = os.path.relpath(pic, self.wall_dir)
-        return os.path.join(self.cache_dir, rel_path + ".jpg")
+        return thumbnail_cache_path(self.cache_dir, self.wall_dir, pic)
 
     def _request(self, path):
         if path in self._inflight or path in self._failed:
@@ -616,13 +746,56 @@ class PreviewLabel(QLabel):
 class GridView(QListView):
     zoomRequested = pyqtSignal(int)     # +1 / -1
     spacePressed = pyqtSignal()
+    viewportResized = pyqtSignal()
+
+    WHEEL_STEP_PX = 120     # pixels per wheel notch; raise for faster scrolling
+    SCROLL_MS = 180         # animation length; lower = snappier
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(40)      # arrow-key / scrollbar-arrow step
+        self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
+        self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scroll_target = None
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewportResized.emit()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.zoomRequested.emit(1 if event.angleDelta().y() > 0 else -1)
             event.accept()
             return
-        super().wheelEvent(event)
+
+        bar = self.verticalScrollBar()
+        phase = event.phase()
+        touchpad = phase in (Qt.ScrollPhase.ScrollBegin, Qt.ScrollPhase.ScrollUpdate,
+                             Qt.ScrollPhase.ScrollEnd, Qt.ScrollPhase.ScrollMomentum)
+        # print("wheel", phase, event.pixelDelta(), event.angleDelta())   # debug
+        if touchpad or bar.maximum() == 0:
+            super().wheelEvent(event)       # touchpads are already smooth
+            return
+
+        dy = event.angleDelta().y()
+        if dy == 0:
+            dy = event.pixelDelta().y()     # fallback; treated as roughly one notch per 120 px
+        notches = dy / 120.0
+
+        base = self._scroll_target if (
+            self._scroll_target is not None
+            and self._scroll_anim.state() == QPropertyAnimation.State.Running
+        ) else bar.value()
+        target = int(max(bar.minimum(), min(bar.maximum(), base - notches * self.WHEEL_STEP_PX)))
+        self._scroll_target = target
+
+        self._scroll_anim.stop()
+        self._scroll_anim.setDuration(self.SCROLL_MS)
+        self._scroll_anim.setStartValue(bar.value())
+        self._scroll_anim.setEndValue(target)
+        self._scroll_anim.start()
+        event.accept()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Space:
@@ -733,15 +906,15 @@ class WallpaperApp(QMainWindow):
         self.settings = QSettings("wallpaper-selector", "WallpaperGui")
         self._load_settings()
 
-        self.wall_base_dir = os.path.expanduser("~/Pictures/wallpapers")
+        self.wall_base_dir = default_wallpaper_dir()
         monitor = detect_monitor()      # detected once, used for the folder *and* the size
         resolution = f"{monitor[0]}x{monitor[1]}" if monitor else None
         self.wall_dir = pick_wall_dir(self.wall_base_dir, aspect_override, resolution)
         self.resize(self._initial_window_size(monitor))
         self.setWindowTitle(f"Wallpaper Selector — {os.path.basename(self.wall_dir)}")
 
-        self.cache_dir = os.path.expanduser("~/.cache/wallpaper-thumbnails")
-        self.db_path = os.path.expanduser("~/.cache/wallpaper-changer.db")
+        self.cache_dir, self.db_path = default_cache_paths()
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         os.makedirs(self.cache_dir, exist_ok=True)
 
         # Rows in the DB belong to one aspect folder; everything is scoped to it
@@ -1042,6 +1215,7 @@ class WallpaperApp(QMainWindow):
         self.grid_widget.doubleClicked.connect(lambda _idx: self.apply_wallpaper())
         self.grid_widget.zoomRequested.connect(self.on_zoom_requested)
         self.grid_widget.spacePressed.connect(self.toggle_quick_look)
+        self.grid_widget.viewportResized.connect(self.update_grid_layout)
         grid_layout.addWidget(self.grid_widget)
         content_splitter.addWidget(grid_container)
 
@@ -1378,16 +1552,17 @@ class WallpaperApp(QMainWindow):
         return 16 / 9   # not cached: retry once pictures exist
 
     def update_grid_layout(self):
-        viewport_width = self.grid_widget.viewport().width()
+        view = self.grid_widget
+        # Always reserve the scrollbar's width, so the layout doesn't flip-flop
+        # when the scrollbar appears or disappears.
+        viewport_width = (view.width() - 2 * view.frameWidth()
+                          - view.verticalScrollBar().sizeHint().width() - 1)
         if viewport_width <= 0:
             return
 
         aspect_ratio = self._get_aspect_ratio()
-        min_thumb_width = self.thumb_width
-        spacing = 12
-
-        cols = max(1, viewport_width // (min_thumb_width + spacing))
-        item_width = max(min_thumb_width, (viewport_width - (cols * spacing)) // cols)
+        cols = max(1, viewport_width // self.thumb_width)
+        item_width = viewport_width // cols      # cells tile the full width
         item_height = int(item_width / aspect_ratio)
 
         # setIconSize/setGridSize force a relayout: skip when nothing changed
@@ -1669,6 +1844,10 @@ class WallpaperApp(QMainWindow):
             QMessageBox.warning(self, "Warning", "That wallpaper is hidden by the NSFW blur.")
             return
 
+        if IS_WINDOWS:
+            self._apply_windows(path)
+            return
+
         # The applicator wants the path relative to the aspect folder ("/series/file.png")
         rel_path = "/" + os.path.relpath(path, self.wall_dir)
 
@@ -1698,6 +1877,37 @@ class WallpaperApp(QMainWindow):
             subprocess.Popen([applicator_script, rel_path], start_new_session=True)
         except OSError as exc:
             print(f"Could not start {applicator_script}: {exc}", file=sys.stderr)
+        QApplication.quit()
+
+    def _apply_windows(self, path):
+        """Hand the chosen wallpaper to setRandomWallpaper-WE.ps1 (all monitors + theme refresh)."""
+        shell = find_powershell()
+        if not shell:
+            QMessageBox.critical(self, "Error", "PowerShell 7 (pwsh.exe) not found.\n"
+                                 "Install it with: winget install Microsoft.PowerShell")
+            return
+        if not os.path.isfile(APPLY_SCRIPT):
+            QMessageBox.critical(self, "Error", f"{APPLY_SCRIPT} not found - run install-Windows.ps1 first.")
+            return
+        # relative to the aspect folder, e.g. "series\\file.png"
+        rel_path = os.path.relpath(path, self.wall_dir)
+        cmd = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+               "-File", APPLY_SCRIPT, "-Wallpaper", rel_path]
+        log_path = os.path.join(WC_ROOT, "apply.log")
+
+        try:
+            with open(log_path, "wb") as log:
+                subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    creationflags=_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                    close_fds=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "Error", f"Could not start PowerShell:\n{exc}")
+            return
+
+        self.hide()
+        self.close()
+        QApplication.processEvents()
         QApplication.quit()
 
 

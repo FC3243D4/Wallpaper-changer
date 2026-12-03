@@ -25,6 +25,12 @@ Options:
   --update-wallpapers   Copy only new and updated wallpapers to the destination
   --zen-hotreload       Install live theme reload support for Zen Browser
   --help                Show this help message
+
+Every question can be answered in advance with an environment variable, which is
+how Install-Linux-GUI.py drives this script: WC_ANSWER_<KEY>=y|n for DELETE_CONFIG_DIR,
+COPY_SCRIPTS, DELETE_WALLPAPERS_DIR, COPY_WALLPAPERS, CREATE_PICTURES_DIR, CLONE_OFFER,
+NSFW and APPLY_NOW; WC_ANSWER_RATIOS="16-9 21-9" for the aspect ratios; and
+ZEN_HOTRELOAD_AUTO=yes|no for Zen. Unset ones are asked as usual.
 EOF
 }
 
@@ -102,34 +108,56 @@ cmd_update_wallpapers() {
     # so new ratio folders added to the repo are picked up automatically.
     detectedRatios=()
     detect_aspect_ratios "$wallpapersSource" detectedRatios
+    installedRatios=()
+    mapfile -t installedRatios < <(
+        find "$HOME/Pictures/wallpapers" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+    )
+
+    if (( ${#installedRatios[@]} == 0 )); then
+        echo "there are no installed wallpaper, please run --install first."
+        exit 1
+    fi
+
+    in_array() {
+        local needle="$1"; shift
+        local item
+        for item in "$@"; do
+            [[ "$item" == "$needle" ]] && return 0
+        done
+        return 1
+    }
 
     # Check if any nsfw wallpapers are already present in the destination
     # by looking for files whose names start with "nsfw".
     syncNsfw=false
-    if find "$HOME/Pictures/wallpapers" -maxdepth 2 -name "nsfw*" -print -quit 2>/dev/null | grep -q .; then
+    if find "$HOME/Pictures/wallpapers" -maxdepth 3 -name "nsfw*" -print -quit 2>/dev/null | grep -q .; then
         syncNsfw=true
         echo "Detected existing nsfw wallpapers — those will be synced too."
     fi
 
-    sourceDirs=()
+    sfwDirs=()
+    nsfwDirs=()
     for ratio in "${detectedRatios[@]}"; do
-        [ -d "$wallpapersSource/sfw/$ratio" ] && sourceDirs+=("$wallpapersSource/sfw/$ratio")
+        in_array "$ratio" "${installedRatios[@]}" || continue
+        [ -d "$wallpapersSource/sfw/$ratio" ]  && sfwDirs+=("$wallpapersSource/sfw/$ratio")
+        [ -d "$wallpapersSource/nsfw/$ratio" ] && nsfwDirs+=("$wallpapersSource/nsfw/$ratio")
     done
-    if [ "$syncNsfw" = true ]; then
-        for ratio in "${detectedRatios[@]}"; do
-            [ -d "$wallpapersSource/nsfw/$ratio" ] && sourceDirs+=("$wallpapersSource/nsfw/$ratio")
-        done
-    fi
 
-    if (( ${#sourceDirs[@]} == 0 )); then
-        echo "No wallpaper directories found in the repo."
+    dest="$HOME/Pictures/wallpapers/"
+
+    if (( ${#sfwDirs[@]} == 0 )) && (( ${#nsfwDirs[@]} == 0 )); then
+        echo "No matching aspect ratio folders found in the repo to sync with installed wallpapers."
         exit 1
     fi
 
-    if [ "$syncNsfw" = true ]; then
-        copy_with_bar "Syncing wallpapers..." "${sourceDirs[@]}" "$HOME/Pictures/wallpapers/"
-    else
-        copy_with_bar "Syncing wallpapers..." --exclude="nsfw*" "${sourceDirs[@]}" "$HOME/Pictures/wallpapers/"
+    # sfw: skip anything named nsfw-*, so those files are also protected from deletion
+    copy_with_bar "Syncing wallpapers..." --delete --exclude='nsfw-*' "${sfwDirs[@]}" "$dest"
+
+    # nsfw: only touch nsfw-* files (keep directories, include nsfw-*, exclude the rest)
+    if [ "$syncNsfw" = true ] && (( ${#nsfwDirs[@]} > 0 )); then
+        copy_with_bar "Syncing nsfw wallpapers..." --delete \
+            --include='*/' --include='nsfw-*' --exclude='*' \
+            "${nsfwDirs[@]}" "$dest"
     fi
 
     # Invalidate aspect ratio cache so the changer picks up new wallpapers
@@ -176,7 +204,7 @@ cmd_update_scripts() {
         "./scripts-linux/AspectRatioChecker.sh" \
         "./scripts-linux/ThemeRefresher.sh" \
         "./scripts-linux/GenerateWallpaperThumbnails.sh" \
-        "./scripts-linux/WallpaperGui.py" \
+        "./scripts-cross-platform/WallpaperGui.py" \
         "$HOME/.config/WallpaperChanger/"
 
     copy_with_bar "Updating theme refresher support scripts..." \
@@ -217,6 +245,7 @@ cmd_update_scripts() {
 cmd_install() {
     echo "Starting installation process..."
     chmod +x "$supportDir"/*
+    source "$supportDir/Utils.sh"     # ask_read: questions can be preset via WC_ANSWER_<KEY>
 
     packageList=()
     useWayland=true
@@ -237,12 +266,10 @@ cmd_install() {
 
     # 2 WALLPAPER CLONE AND FALLBACK
     # If no wallpapers are cloned it will use the fallback
-    if [ ! -d "./wallpapers" ] && [ -d "./wallpapersDefaultInstall" ]; then
+    if [ ! -d "./wallpapers" ] && [ -d "./wallpapersDefaultInstall/linux" ]; then
         source "$supportDir/WallpaperClone.sh"
-        if [ ! -d "./wallpapers" ] && [ -d "./wallpapersDefaultInstall" ]; then
-            echo "No ./wallpapers folder found — using bundled wallpapersDefaultInstall instead."
-            ln -s "./wallpapersDefaultInstall" "./wallpapers"
-        fi
+        echo "No ./wallpapers folder found — using bundled wallpapersDefaultInstall instead."
+        ln -s "./wallpapersDefaultInstall/linux" "./wallpapers"
     fi
 
     # 3 CHECK FOR EXISTING DIRECTORIES AND FILES
@@ -267,7 +294,7 @@ cmd_install() {
     # of waiting for the next Hyprland session start, so the system is
     # fully themed the moment installation finishes.
     if [ -x "$HOME/.config/WallpaperChanger/WallpaperApplicator.sh" ]; then
-        read -p "wallpaperApplicator.sh random will now be run, be advised that some of your programs might be closed and open again for the theming to be applied, do you wish to procede? [Y/n]"
+        ask_read APPLY_NOW -p "wallpaperApplicator.sh random will now be run, be advised that some of your programs might be closed and open again for the theming to be applied, do you wish to procede? [Y/n]"
         echo ""
         echo ""
         if [[ ! $REPLY =~ ^[Nn]$ ]]; then

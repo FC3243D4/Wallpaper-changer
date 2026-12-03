@@ -112,7 +112,7 @@ from PyQt6.QtGui import QFontDatabase, QPainter, QPalette
 from PyQt6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog,
                              QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
                              QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QRadioButton, QTextBrowser,
-                             QVBoxLayout, QWidget, QWizard, QWizardPage, QSizePolicy)
+                             QVBoxLayout, QWidget, QWizard, QWizardPage, QSizePolicy, QScrollArea)
 
 HOME = Path.home()
 CONFIG_DIR = HOME / ".config" / "WallpaperChanger"
@@ -594,7 +594,27 @@ class RatioGrid(QWidget):
 
 
 
-class StartPage(QWizardPage):
+class ScrollPage(QWizardPage):
+    """Wizard page whose content lives in a scroll area: when the window is smaller than the
+    content needs, scrollbars appear instead of the widgets being cropped.
+    Build the page's layout on `self.body` instead of `self`."""
+
+    def __init__(self):
+        super().__init__()
+        self.body = QWidget()
+        self.body.setAutoFillBackground(False)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        area.viewport().setAutoFillBackground(False)
+        area.setWidget(self.body)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(area)
+
+
+class StartPage(ScrollPage):
     def __init__(self):
         super().__init__()
         self.setTitle("WallpaperChanger")
@@ -603,7 +623,7 @@ class StartPage(QWizardPage):
         self._action = "install"
         self.buttons = {}
 
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout(self.body)
         layout.setSpacing(18)
 
         def create_button(key, title, description, large=False):
@@ -705,7 +725,7 @@ class StartPage(QWizardPage):
 
 
 
-class ExistingPage(QWizardPage):
+class ExistingPage(ScrollPage):
     def __init__(self):
         super().__init__()
         self.setTitle("Existing files found")
@@ -714,7 +734,7 @@ class ExistingPage(QWizardPage):
             "Nothing is deleted unless you say so."
         )
 
-        lay = QVBoxLayout(self)
+        lay = QVBoxLayout(self.body)
         lay.setSpacing(14)
 
         split_row = QHBoxLayout()
@@ -890,12 +910,12 @@ class ExistingPage(QWizardPage):
         return out
 
 
-class SourcePage(QWizardPage):
+class SourcePage(ScrollPage):
     def __init__(self):
         super().__init__()
         self.setTitle("Wallpapers")
         self.setSubTitle("Where should the wallpapers come from?")
-        self.lay = QVBoxLayout(self)
+        self.lay = QVBoxLayout(self.body)
         self.group = QButtonGroup(self)
         self.folder = QLineEdit()
         self.folder.setPlaceholderText("Folder containing sfw/ (and optionally nsfw/)")
@@ -998,11 +1018,11 @@ class SourcePage(QWizardPage):
         return ok, bytes(proc.readAllStandardOutput()).decode(errors="replace")[-600:]
 
 
-class OptionsPage(QWizardPage):
+class OptionsPage(ScrollPage):
     def __init__(self):
         super().__init__()
         self.setTitle("Aspect ratios & wallpapers")
-        self.lay = QVBoxLayout(self)
+        self.lay = QVBoxLayout(self.body)
         self.lay.setSpacing(14)
         self.tiles = []
         self.nsfw_switch = SwitchToggle()
@@ -1102,7 +1122,7 @@ class OptionsPage(QWizardPage):
 
 
 
-class ExtrasPage(QWizardPage):
+class ExtrasPage(ScrollPage):
     def __init__(self):
         super().__init__()
         self.setTitle("Extras")
@@ -1110,7 +1130,7 @@ class ExtrasPage(QWizardPage):
             "Choose which optional actions should be performed."
         )
 
-        lay = QVBoxLayout(self)
+        lay = QVBoxLayout(self.body)
         lay.setSpacing(12)
 
         def create_option(title, description, checked=False):
@@ -1183,12 +1203,12 @@ class ExtrasPage(QWizardPage):
 
 
 
-class SummaryPage(QWizardPage):
+class SummaryPage(ScrollPage):
     def __init__(self):
         super().__init__()
         self.setTitle("Ready to install")
         self.setCommitPage(True)
-        lay = QVBoxLayout(self)
+        lay = QVBoxLayout(self.body)
         self.text = QLabel()
         self.text.setWordWrap(True)
         self.text.setTextFormat(Qt.TextFormat.PlainText)
@@ -1494,7 +1514,9 @@ class InstallerWizard(QWizard):
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         self.setOption(QWizard.WizardOption.NoBackButtonOnLastPage, True)
         self.setStyleSheet(PALETTE_STYLESHEET)
-        self.resize(780, 600)
+        self.setMinimumSize(420, 320)
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(780, screen.width() - 40), min(600, screen.height() - 80))
         self.setPage(P_START, StartPage())
         self.setPage(P_EXISTING, ExistingPage())
         self.setPage(P_SOURCE, SourcePage())

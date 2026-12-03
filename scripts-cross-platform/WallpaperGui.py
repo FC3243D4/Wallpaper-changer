@@ -967,6 +967,8 @@ class WallpaperApp(QMainWindow):
         QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(self.preview_btn_toggle)
         QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self.select_random_wallpaper)
 
+        self._has_both = False      # True when this aspect folder has SFW *and* NSFW wallpapers
+
         # 1. Build UI instantly
         self.init_ui()
 
@@ -1075,7 +1077,9 @@ class WallpaperApp(QMainWindow):
         self.search_bar.textChanged.connect(self.on_search_text_changed)
         sidebar_layout.addWidget(self.search_bar)
 
-        toggles_layout = QHBoxLayout()
+        self.toggles_widget = QWidget()
+        toggles_layout = QHBoxLayout(self.toggles_widget)
+        toggles_layout.setContentsMargins(0, 0, 0, 0)
         toggles_layout.setSpacing(4)
 
         self.sfw_checkbox = QCheckBox("SFW")
@@ -1100,7 +1104,7 @@ class WallpaperApp(QMainWindow):
 
         toggles_layout.addWidget(self.sfw_checkbox)
         toggles_layout.addWidget(self.nsfw_checkbox)
-        sidebar_layout.addLayout(toggles_layout)
+        sidebar_layout.addWidget(self.toggles_widget)
         sidebar_layout.addWidget(self.group_categories_checkbox)
         sidebar_layout.addWidget(self.blur_checkbox)
 
@@ -1255,6 +1259,8 @@ class WallpaperApp(QMainWindow):
         if splitter_state:
             self.main_splitter.restoreState(splitter_state)
 
+        self._update_nsfw_controls()
+
     # ------------------------------------------------------------------
     # Tree
     # ------------------------------------------------------------------
@@ -1263,7 +1269,8 @@ class WallpaperApp(QMainWindow):
         return items[0].data(0, KEY_ROLE) if items else None
 
     def _visible_count(self, counts):
-        sfw, nsfw = self.sfw_checkbox.isChecked(), self.nsfw_checkbox.isChecked()
+        sfw = self.sfw_checkbox.isChecked() or not self._has_both
+        nsfw = self.nsfw_checkbox.isChecked() or not self._has_both
         return (counts[0] if sfw else 0) + (counts[1] if nsfw else 0)
 
     def update_tree_counts(self):
@@ -1353,6 +1360,8 @@ class WallpaperApp(QMainWindow):
             self.tree.setUpdatesEnabled(True)
             self._tree_updating = False
 
+        self._update_nsfw_controls(all_counts)
+        self.update_tree_counts()
         self.update_tree_counts()
         self._populated = True
         self.populate_grid(preserve=preserve_grid)
@@ -1456,7 +1465,8 @@ class WallpaperApp(QMainWindow):
         self.populate_tree(restore_key=key)
 
     def blur_checkbox_toggle(self):
-        self.blur_checkbox.toggle()
+        if self._has_both:
+            self.blur_checkbox.toggle()
 
     def on_blur_toggled(self, checked):
         self.model.set_blur(checked)
@@ -1464,6 +1474,16 @@ class WallpaperApp(QMainWindow):
         if checked and path and self.model.is_blocked(path):
             self.grid_widget.clearSelection()
             self._clear_selection_state()
+
+    def _update_nsfw_controls(self, counts=None):
+        """SFW / NSFW / blur controls only make sense when both kinds exist in this folder."""
+        if counts is not None:
+            self._has_both = counts[0] > 0 and counts[1] > 0
+        both = self._has_both
+        self.toggles_widget.setVisible(both)
+        self.blur_checkbox.setVisible(both)
+        # The checkboxes keep their saved values; the blur just can't be active while hidden
+        self.model.set_blur(both and self.blur_checkbox.isChecked())
 
     def _filter_state(self):
         return (
@@ -1493,8 +1513,8 @@ class WallpaperApp(QMainWindow):
         query_conditions = ["substr(path, 1, ?) = ?"]
         query_params = [prefix_len, prefix]
 
-        show_sfw = self.sfw_checkbox.isChecked()
-        show_nsfw = self.nsfw_checkbox.isChecked()
+        show_sfw = self.sfw_checkbox.isChecked() or not self._has_both
+        show_nsfw = self.nsfw_checkbox.isChecked() or not self._has_both
 
         if show_sfw and not show_nsfw:
             query_conditions.append("is_nsfw = 0")

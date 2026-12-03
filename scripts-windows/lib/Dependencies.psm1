@@ -6,6 +6,8 @@
 #                     binaries (and I found no winget/scoop package), so it is
 #                     built from source with `cargo install matugen --locked`;
 #                     if Rust is missing, rustup can be installed via winget first.
+#                     The default Rust target (MSVC) also needs the Visual Studio C++ Build
+#                     Tools (link.exe); they are checked for and offered via winget first.
 #   Install-FilePilot optional third-party file manager (winget: Voidstar.FilePilot).
 #   Install-AutoHotkey optional, for the keyboard shortcuts (winget: AutoHotkey.AutoHotkey, v2).
 #   Install-PythonEnv  Python + PyQt6 for the picker GUI and thumbnails: finds a working interpreter
@@ -15,7 +17,7 @@
 # Every function takes -Yes (answer yes to the install question) and
 # -NonInteractive (never ask, never install - just report what is missing).
 # Each question can also be answered in advance with WC_ANSWER_<KEY>=y|n (see Confirm-Choice):
-# RUST, MATUGEN, FILEPILOT, AUTOHOTKEY, PYTHON, PYVENV.
+# RUST, BUILDTOOLS, MATUGEN, FILEPILOT, AUTOHOTKEY, PYTHON, PYVENV.
 
 Set-StrictMode -Version Latest
 Import-Module (Join-Path $PSScriptRoot 'WallpaperChanger.Common.psm1') -DisableNameChecking
@@ -52,6 +54,48 @@ function Test-WingetPackage {
     $LASTEXITCODE -eq 0
 }
 
+function Find-MsvcLinker {
+    # True when the Visual Studio C++ tools (link.exe) that Rust's default Windows target needs are
+    # installed. Asked of vswhere on purpose: link.exe is not on PATH outside a developer prompt, and
+    # a `link` on PATH may be Git's coreutils one.
+    $pf86 = ${env:ProgramFiles(x86)}
+    if (-not $pf86) { return $false }
+    $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { return $false }
+    $dir = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+    [bool]$dir
+}
+
+function Test-RustUsesMsvc {
+    # False only when the installed toolchain targets windows-gnu (which brings its own linker).
+    param([Parameter(Mandatory)][string]$Cargo)
+    $rustc = Join-Path (Split-Path -Parent $Cargo) 'rustc.exe'
+    if (-not (Test-Path -LiteralPath $rustc -PathType Leaf)) { return $true }
+    $info = & $rustc -vV 2>$null
+    -not [bool]($info | Where-Object { $_ -match '^host:\s.*-gnu' })
+}
+
+function Install-MsvcBuildTools {
+    # Makes sure link.exe is available. Returns $true when it is (already, or after installing).
+    param([switch]$Yes, [switch]$NonInteractive)
+    if (Find-MsvcLinker) { return $true }
+
+    Write-Host 'The Visual Studio C++ Build Tools are missing. Rust needs their linker (link.exe) to compile matugen.' -ForegroundColor Yellow
+    $winget = Get-Command 'winget' -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        Write-Host "  Install 'Build Tools for Visual Studio' with the 'Desktop development with C++' workload (https://aka.ms/vs/17/release/vs_BuildTools.exe), then re-run this installer." -ForegroundColor Yellow
+        return $false
+    }
+    if (-not (Confirm-Choice 'Install the Visual Studio C++ Build Tools with winget (Microsoft.VisualStudio.2022.BuildTools; a few GB, Windows will ask for permission)?' -Key BUILDTOOLS -Yes:$Yes -NonInteractive:$NonInteractive)) {
+        return $false
+    }
+    & $winget.Source install --id Microsoft.VisualStudio.2022.BuildTools --exact --accept-package-agreements --accept-source-agreements --override '--passive --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+    if ($LASTEXITCODE -notin 0, 3010) { Write-Warning "The Build Tools installer reported exit code $LASTEXITCODE." }
+    if (Find-MsvcLinker) { return $true }
+    Write-Warning "The C++ tools are still not detected. Open 'Visual Studio Installer', choose Modify on 'Build Tools', tick 'Desktop development with C++', then re-run this installer."
+    $false
+}
+
 function Install-Matugen {
     # Returns the path to matugen, or $null if it is still missing afterwards.
     param([switch]$Yes, [switch]$NonInteractive)
@@ -65,7 +109,7 @@ function Install-Matugen {
     $cargo = Find-Cargo
     if (-not $cargo) {
         $winget = Get-Command 'winget' -ErrorAction SilentlyContinue
-        if ($winget -and (Confirm-Choice 'Rust (cargo) is missing. Install it with winget (Rustlang.Rustup; its installer may offer to add the Visual Studio C++ Build Tools, which it needs)?' -Key RUST -Yes:$Yes -NonInteractive:$NonInteractive)) {
+        if ($winget -and (Confirm-Choice 'Rust (cargo) is missing. Install it with winget (Rustlang.Rustup; the C++ Build Tools it needs are checked for afterwards)?' -Key RUST -Yes:$Yes -NonInteractive:$NonInteractive)) {
             & $winget.Source install --id Rustlang.Rustup --exact --accept-package-agreements --accept-source-agreements
             $cargo = Find-Cargo
             if (-not $cargo) { Write-Warning 'Rust is not available yet. Finish the rustup setup, then re-run this installer.' }
@@ -77,6 +121,11 @@ function Install-Matugen {
     }
 
     if (Confirm-Choice "Build and install matugen now with '$cargo install matugen --locked'?" -Key MATUGEN -Yes:$Yes -NonInteractive:$NonInteractive) {
+        # Without the C++ linker every crate's build script fails with "linker `link.exe` not found".
+        if ((Test-RustUsesMsvc -Cargo $cargo) -and -not (Install-MsvcBuildTools -Yes:$Yes -NonInteractive:$NonInteractive)) {
+            Write-Warning 'matugen was not built: the C++ Build Tools are required. Install them, then re-run this installer (or run: cargo install matugen --locked).'
+            return $null
+        }
         & $cargo install matugen --locked
         if ($LASTEXITCODE -ne 0) {
             Write-Warning "cargo install matugen failed (exit $LASTEXITCODE). The most common cause is a missing C++ linker: install the Visual Studio Build Tools ('Desktop development with C++') and retry."

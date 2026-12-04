@@ -87,7 +87,7 @@ if (-not $NoUi -and -not $IsWindows) { throw 'This installer is for Windows. Use
 $script:IsWin = [bool]$IsWindows
 $script:DefaultInstallDir = Join-Path $env:LOCALAPPDATA 'WallpaperChanger'
 $env:WALLPAPERCHANGER_HOME = $script:DefaultInstallDir      # so the modules read the real config of an existing install
-foreach ($m in 'WallpaperChanger.Common', 'Matugen', 'Dependencies', 'InstallerUi', 'Monitors') {
+foreach ($m in 'WallpaperChanger.Common', 'Matugen', 'Dependencies', 'InstallerUi', 'Monitors', 'WallpaperSeries') {
     Import-Module (Join-Path (Join-Path (Join-Path $script:Repo 'scripts-windows') 'lib') "$m.psm1") -Force -DisableNameChecking
 }
 
@@ -141,6 +141,9 @@ function Get-InstallPlan {
     if ($c.Sync) {
         $a += '-AspectRatios'; $a += (@($c.Ratios) -join ',')
         if ($c.Nsfw) { $a += '-IncludeNsfw' }
+        if ($c.SeriesNeeded) {                                    # only when the series page was shown (more than one series)
+            if ($c.SeriesAll) { $a += '-AllSeries' } else { $a += '-Series'; $a += (@($c.Series) -join ',') }
+        }
     }
     else { $a += '-SkipWallpapers' }
     if (-not $c.Hotkeys) { $a += '-NoStartup' }
@@ -163,7 +166,17 @@ function Get-InstallPlan {
     $s = @()
     $s += if ($c.Sync) { "- Wallpapers: copy the repo's wallpapers (ratios: $(@($c.Ratios) -join ', ')) into $($c.WallpaperDir)" } else { '- Wallpapers: leave my wallpaper folder alone' }
     if ($c.Sync) {
-        $s += '  WARNING: files in those ratio folders that are not in the repo will be deleted (nsfw-* files never)'
+        if ($c.SeriesNeeded -and -not $c.SeriesAll) {
+            $names = @($c.Series)
+            $shown = ($names | Select-Object -First 8) -join ', '
+            if ($names.Count -gt 8) { $shown += " and $($names.Count - 8) more" }
+            $s += "- Series: $($names.Count) of $($c.SeriesTotal) ($shown)"
+            $s += '  WARNING: files in those series folders that are not in the repo will be deleted (nsfw-* files never); other series are left alone'
+        }
+        else {
+            if ($c.SeriesNeeded) { $s += "- Series: all $($c.SeriesTotal)" }
+            $s += '  WARNING: files in those ratio folders that are not in the repo will be deleted (nsfw-* files never)'
+        }
         if ($c.Nsfw) { $s += '- NSFW wallpapers are added too' }
     }
     $progs = @()
@@ -418,6 +431,21 @@ function Set-FlatInvisible {
     $Ctl.FlatAppearance.MouseOverBackColor = $c
     $Ctl.FlatAppearance.MouseDownBackColor = $c
     $Ctl.BackColor = $c
+}
+function Get-ScrollBarWidth { [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth }
+function Measure-LabelHeight {
+    # Height a label needs for its text when wrapped at $Width (the label keeps AutoSize off, so we size it ourselves).
+    param($Label, [int]$Width)
+    [int]$Label.GetPreferredSize((New-Size $Width 0)).Height
+}
+function Enable-Focusable {
+    # A Panel cannot take focus by default, so the mouse wheel would not scroll it until something inside was clicked.
+    param($Ctl)
+    try {
+        $Ctl.GetType().GetMethod('SetStyle', [System.Reflection.BindingFlags]'Instance,NonPublic').Invoke($Ctl, @([System.Windows.Forms.ControlStyles]::Selectable, $true))
+        $Ctl.TabStop = $true
+    }
+    catch { }
 }
 function Set-AntiAlias { param($E) $E.Graphics.SmoothingMode = 'AntiAlias' }
 function Draw-RoundRect {
@@ -686,6 +714,175 @@ function Test-RatiosPage {
     return $true
 }
 
+# ---- series page: a matrix of checkboxes that reflows with the window ------------------------------------
+function Get-SelectedRatios {
+    # The aspect ratios the ratios page ended up with (the only one when there is just one).
+    param($Facts, $Pages)
+    $r = $Pages.ratios.Ctl
+    if (@($r.Tiles).Count -gt 0) { return @($r.Tiles | Where-Object { $_.Check.Checked } | ForEach-Object { $_.Ratio }) }
+    return @($Facts.Source.Ratios)
+}
+
+function Get-SeriesCandidates {
+    # Series available for the current source + ratios + NSFW choice, one entry per series however many ratios have it
+    # (NSFW-only series only when NSFW is on). Cached per choice. Empty when nothing will be copied.
+    param($Facts, $Pages)
+    $r = $Pages.ratios.Ctl
+    $c = $Pages.series.Ctl
+    if (-not $Facts.Source.Path -or -not $Pages.wallpapers.Ctl.Sync.Checked -or -not $r.Filled) { return @() }
+    $ratios = @(Get-SelectedRatios $Facts $Pages)
+    $nsfw = [bool]($r.NsfwCard.Visible -and $r.Nsfw.Checked)
+    $key = "$($Facts.Source.Path)|$nsfw|$($ratios -join ',')"
+    if ($c.CacheKey -ne $key) {
+        $c.CacheKey = $key
+        $c.Cache = @(Get-WallpaperSeries -Root $Facts.Source.Path -Ratios $ratios -IncludeNsfw:$nsfw)
+    }
+    return @($c.Cache)
+}
+
+function Get-SeriesSelection {
+    # @{ Needed; Names; All; Total } : what the series page currently stands for.
+    param($Facts, $Pages)
+    $c = $Pages.series.Ctl
+    $cand = @(Get-SeriesCandidates $Facts $Pages)
+    if ($cand.Count -le 1) { return @{ Needed = $false; Names = @(); All = $true; Total = $cand.Count } }
+    $names = @($cand | ForEach-Object { $_.Name } | Where-Object { -not $c.State.ContainsKey($_) -or $c.State[$_] })
+    @{ Needed = $true; Names = $names; All = ($names.Count -eq $cand.Count); Total = $cand.Count }
+}
+
+function New-SeriesTile {
+    # One checkbox tile. Its size and the wrapping of its name are set by Update-SeriesLayout.
+    param([string]$Name, [string]$Kind, [bool]$Checked)
+    $tile = New-Ctl 'Panel' @{ Width = 220; Height = 44; BackColor = (New-SysColor 'Window') }
+    $check = New-Ctl 'CheckBox' @{ Text = ''; Left = 12; Top = 11; Width = 20; Height = 20; Checked = $Checked }
+    $name = New-Ctl 'Label' @{ Text = $Name; Left = 38; Top = 10; Width = 160; Height = 20; AutoSize = $false; UseMnemonic = $false; Font = (New-UiFont 'Segoe UI' 9 $true) }
+    $isNsfw = ($Kind -eq 'nsfw')
+    $note = New-Ctl 'Label' @{ Text = $(if ($isNsfw) { 'NSFW only' } else { '' }); Left = 38; Top = 30; Width = 160; Height = 16; AutoSize = $false; Visible = $isNsfw }
+    foreach ($x in $check, $name, $note) { Add-Child $tile $x }
+    $tag = @{ Name = $Name; Check = $check; Card = $tile }
+    foreach ($x in $tile, $check, $name, $note) { $x.Tag = $tag }
+    foreach ($x in $tile, $name, $note) { On $x 'Click' { param($s, $e) Switch-CardCheck $s }; Set-HandCursor $x }
+    foreach ($x in $tile, $name, $note) { On $x 'MouseEnter' { Focus-SeriesScroll } }
+    On $tile 'Paint' { param($s, $e) Paint-Card $s $e }
+    On $check 'CheckedChanged' { param($s, $e) Refresh-Ctl $s.Tag.Card; Set-SeriesState $s.Tag.Name ([bool]$s.Checked) }
+    Enable-DoubleBuffer $tile
+    @{ Tile = $tile; Check = $check; Name = $Name; Label = $name; Note = $note }
+}
+
+function Focus-SeriesScroll { try { [void]$script:Pg.series.Ctl.Scroll.Focus() } catch { } }
+
+function Set-SeriesState {
+    param([string]$Name, [bool]$On)
+    $script:Pg.series.Ctl.State[$Name] = $On
+    Update-SeriesCount
+}
+
+function Update-SeriesCount {
+    $c = $script:Pg.series.Ctl
+    $total = @($c.Tiles).Count
+    $on = @($c.Tiles | Where-Object { $_.Check.Checked }).Count
+    $c.Count.Text = "$on of $total selected"
+}
+
+function Set-AllSeries {
+    param([bool]$On)
+    foreach ($t in @($script:Pg.series.Ctl.Tiles)) { $t.Check.Checked = $On }
+}
+
+function Update-SeriesLayout {
+    # Lays the tiles out as a matrix for the current width: as many columns as fit (Get-SeriesGridColumns), equal-width cells,
+    # each name wrapped inside its cell (so a long name makes a taller row, never a wider column or a cut-off name), every
+    # row as tall as its tallest tile. Runs on every resize; does nothing when neither columns nor cell width changed.
+    $c = $script:Pg.series.Ctl
+    $tiles = @($c.Tiles)
+    if ($tiles.Count -eq 0) { return }
+    $gap = 10
+    $width = [Math]::Max(150, $c.Scroll.Width - (Get-ScrollBarWidth) - 6)       # independent of the scrollbar showing up
+    $cols = [int](Get-SeriesGridColumns -Width $width -Count $tiles.Count -MinTileWidth 210 -Gap $gap)
+    $cellW = [int][Math]::Floor(($width - $gap * ($cols - 1)) / $cols)
+    if ($cols -eq $c.LastCols -and $cellW -eq $c.LastCellW) { return }
+    $c.LastCols = $cols
+    $c.LastCellW = $cellW
+    $textW = [Math]::Max(40, $cellW - 38 - 12)
+    $c.Grid.SuspendLayout()
+    $y = 0
+    for ($i = 0; $i -lt $tiles.Count; $i += $cols) {
+        $row = @($tiles[$i..([Math]::Min($i + $cols, $tiles.Count) - 1)])
+        $rowH = 44
+        foreach ($t in $row) {
+            $t.Label.Width = $textW
+            $lh = Measure-LabelHeight $t.Label $textW
+            $t.Label.Height = $lh
+            $need = 10 + $lh + 10
+            if ($t.Note.Visible) { $t.Note.Width = $textW; $t.Note.Top = 10 + $lh; $need += 16 }
+            $rowH = [Math]::Max($rowH, $need)
+        }
+        for ($k = 0; $k -lt $row.Count; $k++) { $row[$k].Tile.SetBounds($k * ($cellW + $gap), $y, $cellW, $rowH) }
+        foreach ($t in $row) { Refresh-Ctl $t.Tile }
+        $y += $rowH + $gap
+    }
+    $c.Grid.Width = $width
+    $c.Grid.Height = [Math]::Max(1, $y - $gap)
+    $c.Grid.ResumeLayout()
+}
+
+function New-SeriesPage($facts) {
+    $body = New-Ctl 'Panel' @{ Dock = 'Fill'; Padding = (New-Pad 16) }
+    $c = @{ Tiles = @(); State = @{}; CacheKey = $null; Cache = @(); BuiltKey = $null; LastCols = 0; LastCellW = 0 }
+    $c.Title = New-Ctl 'Label' @{ Text = 'Series to install'; Dock = 'Fill'; TextAlign = 'MiddleLeft'; Font = (New-UiFont 'Segoe UI' 9 $true) }
+    $c.Count = New-Ctl 'Label' @{ Text = ''; Dock = 'Right'; Width = 130; TextAlign = 'MiddleRight' }
+    $c.All = New-Ctl 'Button' @{ Text = 'Select all'; Dock = 'Right'; Width = 100 }
+    $c.None = New-Ctl 'Button' @{ Text = 'Select none'; Dock = 'Right'; Width = 100 }
+    $c.Bar = New-Ctl 'Panel' @{ Dock = 'Top'; Height = 34 }
+    foreach ($x in $c.Title, $c.Count, $c.All, $c.None) { Add-Child $c.Bar $x }             # fill first, then the edges
+    $c.Scroll = New-Ctl 'Panel' @{ Dock = 'Fill'; AutoScroll = $true; BackColor = (New-SysColor 'Control') }
+    $c.Grid = New-Ctl 'Panel' @{ Left = 0; Top = 6; Width = 200; Height = 10 }
+    Add-Child $c.Scroll $c.Grid
+    foreach ($x in $c.Scroll, $c.Bar) { Add-Child $body $x }                                 # fill first, then the edge
+    Enable-Focusable $c.Scroll
+    foreach ($x in $c.Scroll, $c.Grid) { On $x 'MouseEnter' { Focus-SeriesScroll } }
+    On $c.All 'Click' { Set-AllSeries $true }
+    On $c.None 'Click' { Set-AllSeries $false }
+    On $c.Scroll 'Resize' { Update-SeriesLayout }
+    On $body 'VisibleChanged' { Update-SeriesLayout }
+    @{ Key = 'series'; Title = 'Wallpaper series'; Subtitle = 'Choose which series to install'; Panel = $body; Ctl = $c
+        OnShow = { Show-SeriesPage }; Validate = { Test-SeriesPage }; Skip = { Test-SeriesPageSkipped } }
+}
+
+function Test-SeriesPageSkipped {
+    # Nothing to choose unless more than one series is available for the ratios and NSFW choice made before.
+    @(Get-SeriesCandidates $script:Facts $script:Pg).Count -le 1
+}
+
+function Show-SeriesPage {
+    # Rebuilds the matrix when the ratio / NSFW choice changed since last time (earlier ticks are kept), then lays it out.
+    $c = $script:Pg.series.Ctl
+    $cand = @(Get-SeriesCandidates $script:Facts $script:Pg)
+    if ($c.BuiltKey -ne $c.CacheKey) {
+        foreach ($t in @($c.Tiles)) { $t.Tile.Dispose() }
+        Clear-Children $c.Grid
+        $list = [System.Collections.Generic.List[object]]::new()
+        foreach ($s in $cand) {
+            $on = $true
+            if ($c.State.ContainsKey($s.Name)) { $on = [bool]$c.State[$s.Name] }
+            $t = New-SeriesTile $s.Name $s.Kind $on
+            Add-Child $c.Grid $t.Tile
+            $list.Add($t)
+        }
+        $c.Tiles = $list.ToArray()
+        $c.BuiltKey = $c.CacheKey
+    }
+    $c.LastCols = 0
+    Update-SeriesLayout
+    Update-SeriesCount
+}
+
+function Test-SeriesPage {
+    $sel = Get-SeriesSelection $script:Facts $script:Pg
+    if ($sel.Needed -and @($sel.Names).Count -eq 0) { Show-Msg 'Select at least one series.' 'Information'; return $false }
+    return $true
+}
+
 function New-ProgramsPage($facts) {
     $body = New-PageBody
     Add-Child $body (New-Text 'These programs are used by Wallpaper-changer. Ticked ones are installed for you (winget asks Windows for permission when needed).')
@@ -745,12 +942,14 @@ function Get-WizardChoices {
     param($facts, $pages)
     $w = $pages.wallpapers.Ctl; $r = $pages.ratios.Ctl; $p = $pages.programs.Ctl; $x = $pages.extras.Ctl
     $sync = [bool]$w.Sync.Checked
+    $sr = Get-SeriesSelection $facts $pages
     $ratios = @()
     if ($sync -and @($r.Tiles).Count -gt 0) { $ratios = @($r.Tiles | Where-Object { $_.Check.Checked } | ForEach-Object { $_.Ratio }) }
     elseif ($sync) { $ratios = @($facts.Source.Ratios) }                 # a single available ratio: nothing to pick
     @{
         InstallDir = $facts.InstallDir; ConfigExists = [bool]$facts.ConfigExists; WallpaperDir = $w.Dir.Text.Trim()
         Sync = $sync; Ratios = $ratios; Nsfw = [bool]($sync -and $r.Nsfw.Checked -and $r.NsfwCard.Visible)
+        SeriesNeeded = [bool]($sync -and $sr.Needed); Series = @($sr.Names); SeriesAll = [bool]$sr.All; SeriesTotal = [int]$sr.Total
         Matugen = [bool]$p.Matugen.Checked; Ahk = [bool]$p.Ahk.Checked; Python = [bool]$p.Python.Checked; FilePilot = [bool]$p.FilePilot.Checked
         BuildCache = [bool]$x.BuildCache.Checked; CacheWatcher = [bool]$x.CacheWatcher.Checked
         Hotkeys = [bool]$x.Hotkeys.Checked; OpenRgbTask = [bool]$x.OpenRgbTask.Checked
@@ -997,12 +1196,13 @@ function New-Wizard {
     $pages.welcome = New-WelcomePage $Facts
     $pages.wallpapers = New-WallpapersPage $Facts
     $pages.ratios = New-RatiosPage $Facts
+    $pages.series = New-SeriesPage $Facts
     $pages.programs = New-ProgramsPage $Facts
     $pages.extras = New-ExtrasPage $Facts
     $pages.summary = New-SummaryPage
     $pages.run = New-RunPage
 
-    $form = New-Ctl 'Form' @{ Text = $script:WindowTitle; ClientSize = (New-Size 780 580); StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; Font = (New-UiFont 'Segoe UI' 9) }
+    $form = New-Ctl 'Form' @{ Text = $script:WindowTitle; ClientSize = (New-Size 780 580); StartPosition = 'CenterScreen'; FormBorderStyle = 'Sizable'; MaximizeBox = $true; MinimumSize = (New-Size 560 480); Font = (New-UiFont 'Segoe UI' 9) }
     $title = New-Ctl 'Label' @{ Text = ''; AutoSize = $true; Location = (New-Point 16 12); Font = (New-UiFont 'Segoe UI' 13 $true) }
     $subtitle = New-Ctl 'Label' @{ Text = ''; AutoSize = $true; Location = (New-Point 18 40) }
     $header = New-Ctl 'Panel' @{ Dock = 'Top'; Height = 68; BackColor = (New-Rgb 255 255 255) }

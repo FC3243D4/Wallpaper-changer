@@ -29,8 +29,10 @@ Options:
 Every question can be answered in advance with an environment variable, which is
 how Install-Linux-GUI.py drives this script: WC_ANSWER_<KEY>=y|n for DELETE_CONFIG_DIR,
 COPY_SCRIPTS, DELETE_WALLPAPERS_DIR, COPY_WALLPAPERS, CREATE_PICTURES_DIR, CLONE_OFFER,
-NSFW and APPLY_NOW; WC_ANSWER_RATIOS="16-9 21-9" for the aspect ratios; and
-ZEN_HOTRELOAD_AUTO=yes|no for Zen. Unset ones are asked as usual.
+NSFW and APPLY_NOW; WC_ANSWER_RATIOS="16-9 21-9" for the aspect ratios;
+WC_ANSWER_SERIES for the wallpaper series (one exact series name per line, or ALL;
+only asked when more than one series is available); and ZEN_HOTRELOAD_AUTO=yes|no
+for Zen. Unset ones are asked as usual.
 EOF
 }
 
@@ -246,6 +248,7 @@ cmd_install() {
     echo "Starting installation process..."
     chmod +x "$supportDir"/*
     source "$supportDir/Utils.sh"     # ask_read: questions can be preset via WC_ANSWER_<KEY>
+    source "$supportDir/SeriesSelect.sh"   # list_series / select_series / series_filter_args, used by WallpaperInstall.sh
 
     packageList=()
     useWayland=true
@@ -279,6 +282,8 @@ cmd_install() {
     source "$supportDir/ScriptsInstall.sh"
 
     # 5 WALLPAPER INSTALLATION
+    # After its aspect-ratio and NSFW questions this step must call select_series
+    # (SeriesSelect.sh) and apply series_filter_args to the copy; see that file.
     source "$supportDir/WallpaperInstall.sh"
 
     # 6 INSTALL THEMES

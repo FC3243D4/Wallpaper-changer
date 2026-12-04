@@ -163,6 +163,44 @@ def query_source(src: Path) -> dict:
     return info
 
 
+# Same SeriesSelect.sh the terminal installer uses: distinct series across the chosen ratios
+# (no duplicates when several ratios share a series), NSFW-only series only when NSFW is on.
+SERIES_QUERY = r'''
+source "$1/SeriesSelect.sh" || exit 1
+root="$2"; nsfw="$3"; shift 3
+list_series "$root" "$nsfw" "$@"
+'''
+
+
+def query_series(src: Path, ratios: list, with_nsfw: bool) -> list:
+    """[(name, kind)] with kind sfw | nsfw (only in the NSFW folders) | both."""
+    if not ratios:
+        return []
+    out = subprocess.run(["bash", "-c", SERIES_QUERY, "bash", str(SUPPORT), str(src), yn(with_nsfw), *ratios],
+                         cwd=REPO, capture_output=True, text=True).stdout
+    items = []
+    for line in out.splitlines():
+        name, _, kind = line.partition("\t")
+        if name:
+            items.append((name, kind or "sfw"))
+    return items
+
+
+ZWSP = "\u200b"
+
+
+def wrappable(name: str, run: int = 14) -> str:
+    """Display text for a series name: invisible break points after - _ . / and inside very long
+    unbroken runs, so a long name wraps inside its tile instead of widening the column or being cut.
+    (Only used for display; the real name is what gets selected and sent.)"""
+    name = re.sub(r"([-_./+])", "\\1" + ZWSP, name)
+    parts = []
+    for chunk in name.split(ZWSP):
+        for i in range(0, len(chunk), run):
+            parts.append(chunk[i:i + run])
+    return ZWSP.join(parts)
+
+
 def qt_screen_fallback(src: Path, ratios: list) -> list:
     """When neither wayland-info nor xrandr reports displays, ask Qt and map through the same checker."""
     found = []
@@ -342,7 +380,7 @@ def yn(flag: bool) -> str:
 # --------------------------------------------------------------------------- #
 # Wizard pages
 # --------------------------------------------------------------------------- #
-P_START, P_EXISTING, P_SOURCE, P_OPTIONS, P_EXTRAS, P_SUMMARY, P_RUN = range(7)
+P_START, P_EXISTING, P_SOURCE, P_OPTIONS, P_SERIES, P_EXTRAS, P_SUMMARY, P_RUN = range(8)
 
 ACTIONS = [
     ("install", "Install (or reinstall) WallpaperChanger", "Dependencies, scripts, wallpapers, themes.", None),
@@ -594,6 +632,107 @@ class RatioGrid(QWidget):
 
 
 
+class SeriesTile(QFrame):
+    """Selectable tile for one wallpaper series: checkbox + name that wraps onto several lines."""
+
+    def __init__(self, name: str, kind: str, checked: bool, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self.setObjectName("SeriesTile")
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(name)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(10)
+
+        self.checkbox = QCheckBox()
+        self.checkbox.setChecked(checked)
+        lay.addWidget(self.checkbox, 0, Qt.AlignmentFlag.AlignTop)
+
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        self.name_lbl = label(wrappable(name), wrap=True, bold=True)
+        # Width comes only from the grid (Ignored), never from the text; height follows the width.
+        pol = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        pol.setHeightForWidth(True)
+        self.name_lbl.setSizePolicy(pol)
+        self.name_lbl.setMinimumWidth(1)
+        col.addWidget(self.name_lbl)
+        if kind == "nsfw":
+            col.addWidget(label("NSFW only", wrap=False, point_delta=-1))
+        col.addStretch(1)
+        lay.addLayout(col, 1)
+
+        self.checkbox.toggled.connect(self._sync_state)
+        self._sync_state(checked)
+
+    def isChecked(self) -> bool:
+        return self.checkbox.isChecked()
+
+    def setChecked(self, checked: bool):
+        self.checkbox.setChecked(checked)
+
+    def _sync_state(self, checked: bool):
+        self.setProperty("selected", checked)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.checkbox.toggle()
+        super().mousePressEvent(event)
+
+
+class SeriesGrid(QWidget):
+    """Matrix of series tiles. The number of columns follows the width (and so the rows follow the
+    count), recomputed whenever the window is resized; columns are equal width, so a long name
+    wraps instead of stretching its column."""
+
+    MIN_TILE_W = 210
+
+    def __init__(self, tiles: list, parent=None):
+        super().__init__(parent)
+        self.tiles = tiles
+        self._cols = 0
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(10)
+        for t in tiles:
+            t.setParent(self)
+        self._relayout(force=True)
+
+    def columns(self) -> int:
+        return self._cols
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout()
+
+    def _relayout(self, force: bool = False):
+        if not self.tiles:
+            return
+        spacing = self.grid.horizontalSpacing()
+        avail = max(self.width(), 1)
+        cols = max(1, min(len(self.tiles), (avail + spacing) // (self.MIN_TILE_W + spacing)))
+        if cols == self._cols and not force:
+            return
+        self._cols = cols
+        while self.grid.count():
+            self.grid.takeAt(0)
+        for c in range(self.grid.columnCount()):
+            self.grid.setColumnStretch(c, 0)
+        for idx, tile in enumerate(self.tiles):
+            r, c = divmod(idx, cols)
+            self.grid.addWidget(tile, r, c)
+        for c in range(cols):
+            self.grid.setColumnStretch(c, 1)
+            self.grid.setColumnMinimumWidth(c, 0)
+        self.grid.invalidate()
+        self.updateGeometry()
+
+
 class ScrollPage(QWizardPage):
     """Wizard page whose content lives in a scroll area: when the window is smaller than the
     content needs, scrollbars appear instead of the widgets being cropped.
@@ -609,6 +748,7 @@ class ScrollPage(QWizardPage):
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         area.viewport().setAutoFillBackground(False)
         area.setWidget(self.body)
+        self.area = area
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(area)
@@ -1026,6 +1166,9 @@ class OptionsPage(ScrollPage):
         self.lay.setSpacing(14)
         self.tiles = []
         self.nsfw_switch = SwitchToggle()
+        self.q = None
+        self.src = None
+        self._series_cache = {}
 
     def _clear_layout(self, layout):
         while layout.count():
@@ -1045,6 +1188,8 @@ class OptionsPage(ScrollPage):
             src = DEFAULT_WALLS
             q = query_source(src)
         self.q = q
+        self.src = src
+        self._series_cache = {}
         self.setSubTitle("Review detected displays, select aspect ratios, and choose wallpaper sets.")
 
         suggested = q["suggested"] or qt_screen_fallback(src, q["ratios"])
@@ -1102,10 +1247,25 @@ class OptionsPage(ScrollPage):
         self.lay.addStretch()
 
     def nextId(self):
-        return P_EXTRAS
+        return P_SERIES if self.wizard().page(P_SERIES).is_needed() else P_EXTRAS
 
     def chosen_ratios(self):
+        if not self.tiles:                                   # a single ratio: nothing to pick, it is the one
+            return list((self.q or {}).get("ratios", []))
         return [t.ratio for t in self.tiles if t.isChecked()]
+
+    def nsfw_selected(self) -> bool:
+        return bool(self.q and self.q["nsfw"] and self.nsfw_switch.isChecked())
+
+    def series_candidates(self) -> list:
+        """[(name, kind)] for the current ratio + NSFW choice, no duplicates across ratios."""
+        if not self.q or self.src is None:
+            return []
+        ratios, nsfw = self.chosen_ratios(), self.nsfw_selected()
+        key = (str(self.src), nsfw, tuple(ratios))
+        if key not in self._series_cache:
+            self._series_cache[key] = query_series(self.src, ratios, nsfw)
+        return self._series_cache[key]
 
     def validatePage(self):
         if self.tiles and not self.chosen_ratios():
@@ -1120,6 +1280,107 @@ class OptionsPage(ScrollPage):
         return a
 
 
+
+
+class SeriesPage(ScrollPage):
+    """Which wallpaper series to install. Only shown when more than one is available for the chosen
+    aspect ratios and NSFW setting; the list is rebuilt every time the page is entered."""
+
+    def __init__(self):
+        super().__init__()
+        self.setTitle("Wallpaper series")
+        self.setSubTitle("Choose which series to install. Only series available for your aspect ratios "
+                         "and NSFW choice are listed.")
+        # a stable viewport width: an appearing scrollbar must not change the column count and flip-flop
+        self.area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.lay = QVBoxLayout(self.body)
+        self.lay.setSpacing(12)
+        self.tiles = []
+        self.grid = None
+        self._state = {}            # name -> ticked; survives going back and forth
+        self._names = []
+        self.count_lbl = QLabel()
+
+    def _opts(self) -> "OptionsPage":
+        return self.wizard().page(P_OPTIONS)
+
+    def is_needed(self) -> bool:
+        return len(self._opts().series_candidates()) > 1
+
+    def _clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+            elif item.layout():
+                self._clear_layout(item.layout())
+
+    def initializePage(self):
+        self._clear_layout(self.lay)
+        items = self._opts().series_candidates()
+        self._names = [n for n, _k in items]
+        self.tiles = []
+
+        self.count_lbl = QLabel()
+        select_all = QPushButton("Select all")
+        select_none = QPushButton("Select none")
+        select_all.clicked.connect(lambda: self._set_all(True))
+        select_none.clicked.connect(lambda: self._set_all(False))
+        bar = QHBoxLayout()
+        bar.addWidget(label("Series to install", bold=True), 1)
+        bar.addWidget(self.count_lbl)
+        bar.addSpacing(8)
+        bar.addWidget(select_all)
+        bar.addWidget(select_none)
+        self.lay.addLayout(bar)
+
+        for name, kind in items:
+            tile = SeriesTile(name, kind, self._state.get(name, True))
+            tile.checkbox.toggled.connect(lambda on, n=name: self._on_toggled(n, on))
+            self.tiles.append(tile)
+        self.grid = SeriesGrid(self.tiles)
+        self.lay.addWidget(self.grid)
+        self.lay.addStretch(1)
+        self._update_count()
+
+    def _on_toggled(self, name: str, on: bool):
+        self._state[name] = on
+        self._update_count()
+
+    def _set_all(self, on: bool):
+        for t in self.tiles:
+            t.setChecked(on)
+
+    def _update_count(self):
+        self.count_lbl.setText(f"{len(self.selected())} of {len(self._names)} selected")
+
+    def selected(self) -> list:
+        return [n for n in self._names if self._state.get(n, True)]
+
+    def nextId(self):
+        return P_EXTRAS
+
+    def validatePage(self):
+        if not self.selected():
+            QMessageBox.information(self, "Wallpaper series", "Select at least one series.")
+            return False
+        return True
+
+    def answers(self) -> dict:
+        if not self.is_needed():
+            return {}
+        sel = self.selected()
+        # ALL when nothing was unticked: the installer then applies no filter at all
+        return {"SERIES": "ALL" if len(sel) == len(self._names) else "\n".join(sel)}
+
+    def describe(self):
+        if not self.is_needed():
+            return None
+        sel = self.selected()
+        if len(sel) == len(self._names):
+            return f"- Series: all {len(sel)}"
+        shown = ", ".join(sel[:8]) + (f" and {len(sel) - 8} more" if len(sel) > 8 else "")
+        return f"- Series: {len(sel)} of {len(self._names)} ({shown})"
 
 
 class ExtrasPage(ScrollPage):
@@ -1226,6 +1487,9 @@ class SummaryPage(ScrollPage):
             lines.append("- Aspect ratios: " + ", ".join(o.chosen_ratios()))
         if o.nsfw_switch.isChecked():
             lines.append("- NSFW wallpapers included")
+        series_line = w.page(P_SERIES).describe()
+        if series_line:
+            lines.append(series_line)
         if e.zen.isChecked():
             lines.append("- Zen live theme reload (if Zen is found)")
         lines.append("- A random wallpaper is applied at the end" if e.apply.isChecked() else "- No wallpaper is applied at the end")
@@ -1485,16 +1749,16 @@ QFrame#StatusBanner, QFrame#DetectedBox {
     background: palette(base);
     color: palette(windowText);
 }
-QFrame#ActionCard, QFrame#RatioTile {
+QFrame#ActionCard, QFrame#RatioTile, QFrame#SeriesTile {
     border: 1px solid palette(midlight);
     border-radius: 8px;
     background: palette(base);
     color: palette(windowText);
 }
-QFrame#ActionCard:hover:!disabled, QFrame#RatioTile:hover {
+QFrame#ActionCard:hover:!disabled, QFrame#RatioTile:hover, QFrame#SeriesTile:hover {
     border: 1px solid palette(highlight);
 }
-QFrame#ActionCard[selected="true"], QFrame#RatioTile[selected="true"] {
+QFrame#ActionCard[selected="true"], QFrame#RatioTile[selected="true"], QFrame#SeriesTile[selected="true"] {
     border: 2px solid palette(highlight);
 }
 QTextBrowser#CompletionCard {
@@ -1521,6 +1785,7 @@ class InstallerWizard(QWizard):
         self.setPage(P_EXISTING, ExistingPage())
         self.setPage(P_SOURCE, SourcePage())
         self.setPage(P_OPTIONS, OptionsPage())
+        self.setPage(P_SERIES, SeriesPage())
         self.setPage(P_EXTRAS, ExtrasPage())
         self.setPage(P_SUMMARY, SummaryPage())
         self.setPage(P_RUN, RunPage())
@@ -1546,6 +1811,7 @@ class InstallerWizard(QWizard):
         a = {"CLONE_OFFER": "n"}
         a.update(self.page(P_EXISTING).answers() if self.needs_existing_page() else {})
         a.update(self.page(P_OPTIONS).answers())
+        a.update(self.page(P_SERIES).answers())
         a.update(self.page(P_EXTRAS).answers())
         env = {f"WC_ANSWER_{k}": v for k, v in a.items()}
         env["ZEN_HOTRELOAD_AUTO"] = "yes" if self.page(P_EXTRAS).zen.isChecked() else "no"

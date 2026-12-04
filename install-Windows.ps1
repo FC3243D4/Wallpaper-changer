@@ -17,6 +17,9 @@
 .PARAMETER IncludeNsfw         Also sync the bundled NSFW wallpapers (files named nsfw-*). Without it you are asked.
 .PARAMETER AspectRatios        Only install these aspect-ratio folders, e.g. -AspectRatios 16-9,21-9 (skips the checklist).
 .PARAMETER AllAspectRatios     Install every aspect ratio the repo has (skips the checklist).
+.PARAMETER Series              Only install these wallpaper series, e.g. -Series frieren,oshi-no-ko (skips the checklist). Only
+                               relevant when more than one series is available for the chosen ratios / NSFW choice.
+.PARAMETER AllSeries           Install every series (skips the checklist).
 .PARAMETER BuildCache          Pre-generate thumbnails and accent colors right away (otherwise you are asked).
 .PARAMETER CacheWatcher        Keep those caches up to date in the background from login (otherwise you are asked).
 .PARAMETER NoCache             Skip everything about the thumbnail/color cache.
@@ -39,6 +42,8 @@ param(
     [switch]$IncludeNsfw,
     [string[]]$AspectRatios,
     [switch]$AllAspectRatios,
+    [string[]]$Series,
+    [switch]$AllSeries,
     [switch]$BuildCache,
     [switch]$CacheWatcher,
     [switch]$NoCache,
@@ -116,6 +121,7 @@ Import-Module (Join-Path $InstallDir 'lib\Matugen.psm1') -Force -DisableNameChec
 Import-Module (Join-Path $InstallDir 'lib\Dependencies.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $InstallDir 'lib\InstallerUi.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $InstallDir 'lib\Monitors.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $InstallDir 'lib\WallpaperSeries.psm1') -Force -DisableNameChecking
 $paths = Get-WcPaths
 if (-not (Test-Path -LiteralPath $paths.Config)) {
     Write-WcFile -Path $paths.Config -Content ([ordered]@{ wallpaperDir = $WallpaperDir; refreshMode = 'Full' } | ConvertTo-Json)
@@ -147,7 +153,9 @@ $null = Install-PythonEnv -Yes:$Yes -NonInteractive:$NonInteractive
 # Same sync rules as `Install-Linux.sh --update-wallpapers`, scoped to the wallpaper folder
 # only: SFW folders are mirrored (files named nsfw-* are never touched), NSFW files are only
 # ever added. Like the Linux installer you pick which aspect ratios to install; the ratios of
-# your connected monitors (and your previous choice) are pre-ticked.
+# your connected monitors (and your previous choice) are pre-ticked. When more than one series
+# is available for that ratio + NSFW choice you also pick the series (a series shared by several
+# ratios is listed once); series that are not picked are neither copied nor touched.
 # Source: .\wallpapers if you have one, otherwise the bundled Windows defaults in
 # wallpapersDefaultInstall\windows (the Linux installer does the same with
 # wallpapersDefaultInstall/linux).
@@ -172,13 +180,30 @@ if ($wallSrc -and -not $SkipWallpapers -and -not $NonInteractive) {
             $chosen = @(Select-AspectRatios -Available $available -Requested $requested -All:$AllAspectRatios -Suggested $sugg.Suggested)
             Set-WcConfigValue -Name aspectRatios -Value $chosen
 
+            $seriesAvailable = @(Get-WallpaperSeries -Root $wallSrc -Ratios $chosen -IncludeNsfw:$withNsfw)
+            $seriesChosen = @(Select-Series -Available $seriesAvailable -Requested $Series -All:$AllSeries -NonInteractive:$NonInteractive)
+            $allSeriesChosen = $seriesChosen.Count -ge $seriesAvailable.Count     # also true with 0 or 1 series: nothing to filter
+
             foreach ($ratio in $chosen) {
-                Invoke-Robocopy (Join-Path $sfwRoot $ratio) (Join-Path $WallpaperDir $ratio) @('/MIR', '/XF', 'nsfw-*')
-                Write-Step "Synced $ratio wallpapers."
-                if ($withNsfw -and (Test-Path -LiteralPath (Join-Path $nsfwRoot $ratio))) {
-                    Invoke-Robocopy (Join-Path $nsfwRoot $ratio) (Join-Path $WallpaperDir $ratio) @('/E')
-                    Write-Step "Added NSFW $ratio wallpapers."
+                if ($allSeriesChosen) {
+                    Invoke-Robocopy (Join-Path $sfwRoot $ratio) (Join-Path $WallpaperDir $ratio) @('/MIR', '/XF', 'nsfw-*')
+                    Write-Step "Synced $ratio wallpapers."
+                    if ($withNsfw -and (Test-Path -LiteralPath (Join-Path $nsfwRoot $ratio))) {
+                        Invoke-Robocopy (Join-Path $nsfwRoot $ratio) (Join-Path $WallpaperDir $ratio) @('/E')
+                        Write-Step "Added NSFW $ratio wallpapers."
+                    }
+                    continue
                 }
+                # Only the picked series: each is mirrored on its own, so series that are not picked
+                # (and any other folder already in the ratio folder) are never touched.
+                foreach ($serie in $seriesChosen) {
+                    $sfwFrom = Join-Path (Join-Path $sfwRoot $ratio) $serie
+                    $nsfwFrom = Join-Path (Join-Path $nsfwRoot $ratio) $serie
+                    $to = Join-Path (Join-Path $WallpaperDir $ratio) $serie
+                    if (Test-Path -LiteralPath $sfwFrom -PathType Container) { Invoke-Robocopy $sfwFrom $to @('/MIR', '/XF', 'nsfw-*') }
+                    if ($withNsfw -and (Test-Path -LiteralPath $nsfwFrom -PathType Container)) { Invoke-Robocopy $nsfwFrom $to @('/E') }
+                }
+                Write-Step "Synced $ratio wallpapers ($($seriesChosen.Count) of $($seriesAvailable.Count) series)."
             }
             $skipped = @($available | Where-Object { $_ -notin $chosen })
             if ($skipped.Count -gt 0) { Write-Host "Not installed: $($skipped -join ', '). Re-run the installer to add them later (folders already on disk are never deleted)." }

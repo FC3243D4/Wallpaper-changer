@@ -38,7 +38,14 @@ else { Write-Output "VscodePatcher: $matugenCache not found, using raw seed colo
 
 $userDir = Join-Path $env:APPDATA 'Code\User'
 $settingsFile = Join-Path $userDir 'settings.json'
-if (-not (Test-Path -LiteralPath $settingsFile)) { Write-Output 'VS Code settings not found, skipping'; return }
+if (-not (Test-Path -LiteralPath $settingsFile)) {
+    # VS Code only creates settings.json once a setting is saved, so a fresh install has the
+    # Code folder but no file. Create it when VS Code is present; skip when it isn't installed.
+    if (-not (Test-Path -LiteralPath (Join-Path $env:APPDATA 'Code'))) { Write-Output 'VS Code not found (no %APPDATA%\Code folder), skipping'; return }
+    New-Item -ItemType Directory -Path $userDir -Force | Out-Null
+    [System.IO.File]::WriteAllText($settingsFile, "{}`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Output "Created $settingsFile"
+}
 
 # --- in-app logo (media\code-icon.svg) -----------------------------------------
 # User installs live in %LOCALAPPDATA%\Programs (writable); system installs in

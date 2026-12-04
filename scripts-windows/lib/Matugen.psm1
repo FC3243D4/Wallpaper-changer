@@ -41,6 +41,19 @@ function Get-MatugenTemplateSet {
     $sgDir = @((Join-Path $env:APPDATA 'SourceGit'), (Join-Path $env:USERPROFILE '.sourcegit')) |
         Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     if ($sgDir) { $set.Add(@{ Name = 'sourcegit'; Input = 'sourceGit-theme.json'; Output = Join-Path $sgDir 'matugen-theme.json' }) }
+    
+    # Vicinae: drop the theme next to the bundled ones (only if Vicinae is installed).
+    if ($env:LOCALAPPDATA) {
+        $vicThemes = Join-Path $env:LOCALAPPDATA 'Programs\Vicinae\themes'
+        if (Test-Path -LiteralPath $vicThemes) {
+            $set.Add(@{ Name = 'vicinae'; Input = 'vicinae.toml'; Output = Join-Path $vicThemes 'matugen.toml' })
+        }
+    }
+    
+    # GitComet: per-user themes dir (created by GitComet on first launch).
+    $gcDir = @((Join-Path $env:LOCALAPPDATA 'gitcomet\themes'), (Join-Path $env:APPDATA 'gitcomet\themes')) |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($gcDir) { $set.Add(@{ Name = 'gitcomet'; Input = 'gitcomet-theme.json'; Output = Join-Path $gcDir 'matugen.json' }) }
     $set
 }
 

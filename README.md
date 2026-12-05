@@ -10,14 +10,22 @@ chmod +x Install-Linux.sh
 ```
 Any dependency will be checked by the script and it will inform you if there are missing ones
 
+### Wallpaper layout and series
+Wallpapers are organised as `sfw/<aspect-ratio>/<series>/<files>` (and `nsfw/<aspect-ratio>/<series>/nsfw-*` files). The installer asks for the aspect ratios, then whether to include NSFW, and finally **which series to install**. That last question is only asked when more than one series is available for your choices:
+ - a series that exists in several aspect ratios is listed once;
+ - series that only exist in the NSFW folders are listed only if you chose to include NSFW;
+ - answer with numbers, ranges (`3-7`), names or `all` (the default).
+
+Series you do not pick are not copied, and series already on disk are never touched. `--update-wallpapers` is not affected: it keeps syncing every series of the installed aspect ratios.
+
 ### Graphical installer
 Prefer a window over the terminal questions? Run
 ```
 python3 Install-Linux-GUI.py
 ```
-It first installs PyQt6 if it is missing (with the same package manager layer the installer uses). The administrator password is asked in your desktop's own authentication dialog (polkit), so no terminal is needed; without polkit it falls back to `sudo` in the terminal. It then opens a wizard: existing files, wallpaper source (bundled, your own folder or a git repo), aspect ratios (pre-ticked to match your connected displays) and the extras. It then runs the same `Install-Linux.sh` and answers its questions for you; a `sudo` password or any question it did not expect shows up as a dialog. The wizard also covers `--update-scripts`, `--update-wallpapers`, `--thumbnails` and `--zen-hotreload`.
+It first installs PyQt6 if it is missing (with the same package manager layer the installer uses). The administrator password is asked in your desktop's own authentication dialog (polkit), so no terminal is needed; without polkit it falls back to `sudo` in the terminal. It then opens a wizard: existing files, wallpaper source (bundled, your own folder or a git repo), aspect ratios (pre-ticked to match your connected displays, with an NSFW switch on the same page when the source has NSFW wallpapers), the wallpaper series and the extras. The series page, which lists what your aspect ratio and NSFW choices make available, is only shown when more than one series is available for your aspect ratio and NSFW choices; it is a matrix of checkboxes (with *Select all* / *Select none*) whose rows and columns follow the window size, and long names wrap instead of widening a column. It then runs the same `Install-Linux.sh` and answers its questions for you; a `sudo` password or any question it did not expect shows up as a dialog. The wizard also covers `--update-scripts`, `--update-wallpapers`, `--thumbnails` and `--zen-hotreload`.
 
-The terminal installer is unchanged. Its questions can also be answered in advance with `WC_ANSWER_<KEY>` variables (see `./Install-Linux.sh --help`), for example `WC_ANSWER_RATIOS="16-9 21-9" WC_ANSWER_NSFW=n ./Install-Linux.sh --install`; anything not preset is asked as usual.
+The terminal installer's questions can also be answered in advance with `WC_ANSWER_<KEY>` variables (see `./Install-Linux.sh --help`), for example `WC_ANSWER_RATIOS="16-9 21-9" WC_ANSWER_NSFW=n ./Install-Linux.sh --install`. The series are preset with `WC_ANSWER_SERIES` (one exact series name per line, or `ALL`); anything not preset is asked as usual.
 
 To ensure the script works at its best please remember to configure [matugen](https://github.com/InioX/matugen) on your system
 
@@ -33,12 +41,12 @@ Install - from the repo root (works from `powershell.exe` too: the installer re-
 powershell.exe -ExecutionPolicy Bypass -File .\install-Windows.ps1
 ```
 ### Graphical installer
-Prefer a window over the terminal questions? Double-click `Install-Windows-GUI.cmd` (or run `Install-Windows-GUI.ps1`). If PowerShell 7 is missing it offers to install it with winget first (a normal Windows permission prompt, no terminal needed), then opens a wizard: what was found on your PC, the wallpaper source and aspect ratios (pre-ticked to match your connected monitors), which programs to install, and the extras (cache, shortcuts, OpenRGB task). It then runs the same `install-Windows.ps1` in a hidden PowerShell and answers its questions for you; anything it did not expect shows up as a dialog.
+Prefer a window over the terminal questions? Double-click `Install-Windows-GUI.cmd` (or run `Install-Windows-GUI.ps1`). If PowerShell 7 is missing it offers to install it with winget first (a normal Windows permission prompt, no terminal needed), then opens a wizard: what was found on your PC, the wallpaper source and aspect ratios (pre-ticked to match your connected monitors, with an NSFW switch on the same page when the source has NSFW wallpapers), the wallpaper series (only when more than one is available for your choices: a matrix of checkboxes with *Select all* / *Select none* that reflows as you resize the window, long names wrap), which programs to install, and the extras (cache, shortcuts, OpenRGB task). It then runs the same `install-Windows.ps1` in a hidden PowerShell and answers its questions for you; anything it did not expect shows up as a dialog.
 
-The terminal installer is unchanged. Its questions can also be answered in advance with `WC_ANSWER_<KEY>` environment variables (`RUST`, `MATUGEN`, `FILEPILOT`, `AUTOHOTKEY`, `PYTHON`, `PYVENV`, `SYNC_WALLPAPERS`, `NSFW`, `BUILD_CACHE`, `CACHE_WATCHER` = `y` or `n`; see the notes in `install-Windows.ps1`); unset ones are asked as usual.
+The terminal installer's questions can also be answered in advance with `WC_ANSWER_<KEY>` environment variables (`RUST`, `MATUGEN`, `FILEPILOT`, `AUTOHOTKEY`, `PYTHON`, `PYVENV`, `SYNC_WALLPAPERS`, `NSFW`, `BUILD_CACHE`, `CACHE_WATCHER` = `y` or `n`; see the notes in `install-Windows.ps1`); unset ones are asked as usual.
 
 ### Terminal installer
-The installer asks which aspect ratios to install (arrow keys + space; the ratios of your connected monitors and your previous choice are pre-ticked); skip the question with `-AspectRatios 16-9,21-9` or `-AllAspectRatios`. Folders already on disk are never deleted. `-Yes` answers yes to the dependency prompts, `-NonInteractive` only reports what is missing. Wallpapers are taken from a `wallpapers` folder next to the installer, or - like on Linux - from the bundled `wallpapersDefaultInstall/windows` if there is none (it needs the same `sfw/<aspect-ratio>/...` layout as the Linux one). Everything lands in `%LOCALAPPDATA%\WallpaperChanger`; re-running updates the scripts and keeps `config.json` and the caches. Wallpapers go in `%USERPROFILE%\Pictures\wallpapers\<aspect-ratio>\` (16-9, 21-9, ...), same layout as on Linux.
+The installer asks which aspect ratios to install (arrow keys + space; the ratios of your connected monitors and your previous choice are pre-ticked); skip the question with `-AspectRatios 16-9,21-9` or `-AllAspectRatios`. When more than one series is available for the chosen ratios (and NSFW choice) it then asks which series to install (numbers, ranges like `3-7`, names or `all`); skip that question with `-Series frieren,oshi-no-ko` or `-AllSeries`. Series that are not picked are neither copied nor touched. Folders already on disk are never deleted. `-Yes` answers yes to the dependency prompts, `-NonInteractive` only reports what is missing. Wallpapers are taken from a `wallpapers` folder next to the installer, or - like on Linux - from the bundled `wallpapersDefaultInstall/windows` if there is none (it needs the same `sfw/<aspect-ratio>/<series>/...` layout as the Linux one). Everything lands in `%LOCALAPPDATA%\WallpaperChanger`; re-running updates the scripts and keeps `config.json` and the caches. Wallpapers go in `%USERPROFILE%\Pictures\wallpapers\<aspect-ratio>\` (16-9, 21-9, ...), same layout as on Linux.
 
 # Usage on Windows
 

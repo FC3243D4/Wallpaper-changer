@@ -19,62 +19,74 @@
     Ci.nsIStyleSheetService,
   );
 
-  class Watcher {
-    constructor(fileName, sheetTypeNames) {
-      this.fileName = fileName;
-      this.sheetTypes = sheetTypeNames.map((t) => sss[t]);
-      this.file = null;
-      this.lastModified = 0;
-    }
+class Watcher {
+  constructor(fileName, sheetTypeNames) {
+    this.fileName = fileName;
+    this.sheetTypes = sheetTypeNames.map((t) => sss[t]);
+    this.file = null;
+    this.lastStamp = "";
+    this.current = null; // last URI we registered
+  }
 
-    init() {
-      try {
-        const chromeDir = Services.dirsvc.get("UChrm", Ci.nsIFile);
-        chromeDir.append(this.fileName);
-        this.file = chromeDir;
-        if (!this.file.exists() || !this.file.isFile()) {
-          console.warn(
-            `[ZenThemeReloader] ${this.fileName} NOT FOUND at: ${this.file.path}`,
-          );
-          return false;
-        }
-        this.lastModified = this.file.lastModifiedTime;
-        console.warn(`[ZenThemeReloader] Watching: ${this.file.path}`);
-        return true;
-      } catch (e) {
-        console.error(`[ZenThemeReloader] Init Error (${this.fileName}): ${e}`);
+  stamp(f) {
+    return `${f.lastModifiedTime}:${f.fileSize}`;
+  }
+
+  init() {
+    try {
+      const f = Services.dirsvc.get("UChrm", Ci.nsIFile);
+      f.append(this.fileName);
+      this.file = f;
+      if (!f.exists() || !f.isFile()) {
+        console.warn(`[ZenThemeReloader] ${this.fileName} NOT FOUND at: ${f.path}`);
         return false;
       }
-    }
-
-    checkAndReload() {
-      try {
-        const fresh = this.file.clone();
-        if (fresh.exists() && fresh.lastModifiedTime > this.lastModified) {
-          this.lastModified = fresh.lastModifiedTime;
-          this.reload();
-        }
-      } catch (e) {
-        console.error(`[ZenThemeReloader] Watch Error (${this.fileName}): ${e}`);
-      }
-    }
-
-    reload() {
-      try {
-        const uri = Services.io.newFileURI(this.file);
-        for (const type of this.sheetTypes) {
-          if (sss.sheetRegistered(uri, type)) {
-            sss.unregisterSheet(uri, type);
-          }
-          sss.loadAndRegisterSheet(uri, type);
-        }
-        Services.obs.notifyObservers(null, "chrome-flush-caches", null);
-        console.warn(`[ZenThemeReloader] Reloaded: ${this.fileName}`);
-      } catch (e) {
-        console.error(`[ZenThemeReloader] Reload Error (${this.fileName}): ${e}`);
-      }
+      this.lastStamp = this.stamp(f);
+      console.warn(`[ZenThemeReloader] Watching: ${f.path}`);
+      return true;
+    } catch (e) {
+      console.error(`[ZenThemeReloader] Init Error (${this.fileName}): ${e}`);
+      return false;
     }
   }
+
+  checkAndReload() {
+    try {
+      const fresh = this.file.clone();
+      if (!fresh.exists()) return;
+      if (fresh.fileSize === 0) return; // mid-write, retry next tick
+      const s = this.stamp(fresh);
+      if (s === this.lastStamp) return;
+      this.lastStamp = s;
+      this.reload();
+    } catch (e) {
+      console.error(`[ZenThemeReloader] Watch Error (${this.fileName}): ${e}`);
+    }
+  }
+
+  reload() {
+    try {
+      const base = Services.io.newFileURI(this.file).spec;
+      const next = Services.io.newURI(`${base}?r=${Date.now()}`);
+
+      // Register the new sheet first so there is never a gap with no theme.
+      for (const type of this.sheetTypes) {
+        sss.loadAndRegisterSheet(next, type);
+      }
+      if (this.current) {
+        for (const type of this.sheetTypes) {
+          if (sss.sheetRegistered(this.current, type)) {
+            sss.unregisterSheet(this.current, type);
+          }
+        }
+      }
+      this.current = next;
+      console.warn(`[ZenThemeReloader] Reloaded: ${this.fileName}`);
+    } catch (e) {
+      console.error(`[ZenThemeReloader] Reload Error (${this.fileName}): ${e}`);
+    }
+  }
+}
 
   const Reloader = {
     watchers: [],

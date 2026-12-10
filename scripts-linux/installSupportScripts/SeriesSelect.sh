@@ -19,8 +19,10 @@
 # answered in advance (how Install-Linux-GUI.py drives it) with
 #   WC_ANSWER_SERIES  one entry per line: "series" (every character) or
 #                     "series:charA+charB" (only those characters), or ALL
-# Interactively: numbers / ranges / names as before, "3:fern+frieren" (names or the
-# numbers shown by "?3") for some characters of series 3, "?3" lists them.
+# Interactively it is a keyboard menu (see _series_tui): up/down move, space toggles,
+# right opens the characters of a series, left goes back, a = all/none, enter confirms.
+# Series are marked [*] (everything selected), [-] (only some characters) or [ ] (nothing).
+# Without a terminal (piped input) everything is selected.
 
 declare -gA SERIES_CHARS=()      # series -> space separated characters (see load_series_characters)
 declare -gA SERIES_EXCLUDE=()    # series -> space separated characters NOT selected
@@ -78,68 +80,213 @@ load_series_characters() {
     done < <(list_series_characters "$@")
 }
 
-# _series_resolve OUTVAR MODE ANSWER NAME...
-#   MODE env:         one entry per line: series, series:charA+charB (exact names) or ALL
-#   MODE interactive: numbers, ranges (3-7), names, N:chars (names or numbers) split by spaces/commas, or all
-# Fills OUTVAR (series) and SERIES_EXCLUDE. Returns 1 when nothing valid was given or a token is unknown.
+# _series_resolve OUTVAR ANSWER NAME...
+#   ANSWER: one entry per line: "series", "series:charA+charB" (exact names) or ALL
+# Fills OUTVAR (series) and SERIES_EXCLUDE. Returns 1 when nothing valid was given or something is unknown.
 _series_resolve() {
-    local -n _res="$1"; local mode="$2" answer="$3"; shift 3
-    local -a all=("$@") tokens=() want=() have=()
+    local -n _res="$1"; local answer="$2"; shift 2
+    local -a all=("$@") lines=() want=() have=()
     local -A taken=()
-    local tok n a b sname cspec c idx bad=0 ticked excluded found
+    local line sname cspec c a ticked excluded found bad=0
     _res=(); SERIES_EXCLUDE=()
-    if [ "$mode" = env ]; then
-        mapfile -t tokens <<< "$answer"
-    else
-        answer="${answer//,/ }"
-        read -r -a tokens <<< "$answer"
-    fi
-    _series_take() { [[ -n "${taken[$1]:-}" ]] || { taken[$1]=1; _res+=("$1"); }; unset 'SERIES_EXCLUDE[$1]'; }
-    # _series_name TEXT -> sets n to the series it names (number in interactive mode), empty if none
-    _series_name() {
-        n=""
-        if [ "$mode" != env ] && [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= ${#all[@]} )); then n="${all[$1-1]}"; return; fi
-        for a in "${all[@]}"; do [[ "$a" == "$1" ]] && { n="$a"; return; }; done
-    }
-    for tok in "${tokens[@]}"; do
-        [ -z "$tok" ] && continue
-        case "${tok,,}" in
-            all) _res=("${all[@]}"); SERIES_EXCLUDE=(); unset -f _series_take _series_name; return 0 ;;
-        esac
-        _series_name "$tok"
-        if [ -n "$n" ]; then _series_take "$n"; continue; fi
-        if [ "$mode" != env ] && [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-            a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[2]}"
-            if (( a >= 1 && b <= ${#all[@]} && a <= b )); then
-                for (( idx = a; idx <= b; idx++ )); do _series_take "${all[idx-1]}"; done
-                continue
-            fi
-        fi
-        if [[ "$tok" == *:* ]]; then                     # series:charA+charB
-            sname="${tok%%:*}"; cspec="${tok#*:}"
-            _series_name "$sname"
-            if [ -z "$n" ]; then echo "  Unknown series: $sname" >&2; bad=1; continue; fi
-            sname="$n"
-            read -r -a have <<< "${SERIES_CHARS[$sname]:-}"
-            ticked=" "; found=0
-            IFS='+' read -r -a want <<< "$cspec"
-            for c in "${want[@]}"; do
-                [ -z "$c" ] && continue
-                if [ "$mode" != env ] && [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#have[@]} )); then c="${have[c-1]}"; fi
-                if [[ " ${have[*]} " == *" $c "* ]]; then ticked+="$c "; found=1
-                else echo "  Unknown character in $sname: $c" >&2; bad=1; fi
-            done
-            (( found )) || { bad=1; continue; }
-            excluded=""
-            for c in "${have[@]}"; do [[ "$ticked" == *" $c "* ]] || excluded+="${excluded:+ }$c"; done
-            _series_take "$sname"
-            [ -n "$excluded" ] && SERIES_EXCLUDE[$sname]="$excluded"
+    mapfile -t lines <<< "$answer"
+    for line in "${lines[@]}"; do
+        [ -z "$line" ] && continue
+        if [ "${line,,}" = all ]; then _res=("${all[@]}"); SERIES_EXCLUDE=(); return 0; fi
+        sname=""
+        for a in "${all[@]}"; do [[ "$a" == "$line" ]] && { sname="$a"; break; }; done
+        if [ -n "$sname" ]; then                          # the whole series
+            [[ -n "${taken[$sname]:-}" ]] || { taken[$sname]=1; _res+=("$sname"); }
+            unset 'SERIES_EXCLUDE[$sname]'
             continue
         fi
-        echo "  Unknown series: $tok" >&2; bad=1
+        if [[ "$line" != *:* ]]; then echo "  Unknown series: $line" >&2; bad=1; continue; fi
+        cspec="${line#*:}"; line="${line%%:*}"            # series:charA+charB
+        for a in "${all[@]}"; do [[ "$a" == "$line" ]] && { sname="$a"; break; }; done
+        if [ -z "$sname" ]; then echo "  Unknown series: $line" >&2; bad=1; continue; fi
+        read -r -a have <<< "${SERIES_CHARS[$sname]:-}"
+        ticked=" "; found=0
+        IFS='+' read -r -a want <<< "$cspec"
+        for c in "${want[@]}"; do
+            [ -z "$c" ] && continue
+            if [[ " ${have[*]} " == *" $c "* ]]; then ticked+="$c "; found=1
+            else echo "  Unknown character in $sname: $c" >&2; bad=1; fi
+        done
+        (( found )) || { bad=1; continue; }
+        excluded=""
+        for c in "${have[@]}"; do [[ "$ticked" == *" $c "* ]] || excluded+="${excluded:+ }$c"; done
+        [[ -n "${taken[$sname]:-}" ]] || { taken[$sname]=1; _res+=("$sname"); }
+        if [ -n "$excluded" ]; then SERIES_EXCLUDE[$sname]="$excluded"; else unset 'SERIES_EXCLUDE[$sname]'; fi
     done
-    unset -f _series_take _series_name
     (( bad == 0 && ${#_res[@]} > 0 ))
+}
+
+# ---- keyboard menu -------------------------------------------------------------------------------
+# _tui_key sets TUI_KEY to up down left right pgup pgdn home end space enter esc all or other.
+_tui_key() {
+    local k rest
+    TUI_KEY=other
+    IFS= read -rsn1 k || { TUI_KEY=esc; return; }
+    case "$k" in
+        $'\e')
+            IFS= read -rsn2 -t 0.05 rest || true
+            case "$rest" in
+                '[A'|OA) TUI_KEY=up ;;      '[B'|OB) TUI_KEY=down ;;
+                '[C'|OC) TUI_KEY=right ;;   '[D'|OD) TUI_KEY=left ;;
+                '[5') IFS= read -rsn1 -t 0.05 _ || true; TUI_KEY=pgup ;;
+                '[6') IFS= read -rsn1 -t 0.05 _ || true; TUI_KEY=pgdn ;;
+                '[H'|OH) TUI_KEY=home ;;    '[F'|OF) TUI_KEY=end ;;
+                '[1'|'[7') IFS= read -rsn1 -t 0.05 _ || true; TUI_KEY=home ;;
+                '[4'|'[8') IFS= read -rsn1 -t 0.05 _ || true; TUI_KEY=end ;;
+                '') TUI_KEY=esc ;;
+            esac ;;
+        ' ') TUI_KEY=space ;;
+        '')  TUI_KEY=enter ;;
+        a|A) TUI_KEY=all ;;
+        k)   TUI_KEY=up ;;   j) TUI_KEY=down ;;   l) TUI_KEY=right ;;   h) TUI_KEY=left ;;
+    esac
+}
+
+# _tui_checklist MODE TITLE HELP COUNT LABEL_FN TOGGLE_FN OPEN_FN ALL_FN STATUS_FN
+#   MODE main: enter returns.  MODE sub: enter, left and esc return.
+#   The *_FN names are called with the item index (LABEL_FN prints the line, OPEN_FN may be empty).
+_tui_checklist() {
+    local mode="$1" title="$2" help="$3" n="$4" label_fn="$5" toggle_fn="$6" open_fn="$7" all_fn="$8" status_fn="$9"
+    local cur=0 top=0 view rows cols i end line
+    (( n > 0 )) || return 0
+    while true; do
+        read -r rows cols < <(stty size 2>/dev/null) || true
+        rows=${rows:-24}; cols=${cols:-80}
+        view=$(( rows - 5 )); (( view < 3 )) && view=3
+        (( cur < top )) && top=$cur
+        (( cur >= top + view )) && top=$(( cur - view + 1 ))
+        printf '\e[H\e[J\e[1m%s\e[0m  %s\n\e[2m%s\e[0m\n\n' "$title" "$("$status_fn")" "${help:0:cols-1}"
+        end=$(( top + view )); (( end > n )) && end=$n
+        for (( i = top; i < end; i++ )); do
+            line="$("$label_fn" "$i")"
+            line="${line:0:cols-5}"
+            if (( i == cur )); then printf '\e[7m > %s\e[0m\n' "$line"; else printf '   %s\n' "$line"; fi
+        done
+        (( n > view )) && printf '\e[2m   %d-%d of %d\e[0m\n' $(( top + 1 )) "$end" "$n"
+        _tui_key
+        case "$TUI_KEY" in
+            up)    (( cur = cur > 0 ? cur - 1 : n - 1 )) ;;
+            down)  (( cur = cur < n - 1 ? cur + 1 : 0 )) ;;
+            pgup)  (( cur = cur - view < 0 ? 0 : cur - view )) ;;
+            pgdn)  (( cur = cur + view > n - 1 ? n - 1 : cur + view )) ;;
+            home)  cur=0 ;;
+            end)   cur=$(( n - 1 )) ;;
+            space) "$toggle_fn" "$cur" ;;
+            all)   "$all_fn" ;;
+            right) [ -n "$open_fn" ] && "$open_fn" "$cur" ;;
+            enter) return 0 ;;
+            left|esc) [ "$mode" = sub ] && return 0 ;;
+        esac
+    done
+}
+
+# state of the menu: _ss_names/_ss_kinds, _ss_sel[series]=0|1 (series without character choice),
+# _ss_csel["series|character"]=0|1 (series with several characters)
+_ss_multi()  { [[ -n "${_ss_chars[$1]:-}" ]]; }
+_ss_ticked() {   # number of ticked characters of series $1
+    local c n=0
+    for c in ${_ss_chars[$1]}; do [[ "${_ss_csel[$1|$c]}" == 1 ]] && n=$(( n + 1 )); done
+    echo "$n"
+}
+_ss_state() {   # all | some | none
+    local name="$1" t total
+    if _ss_multi "$name"; then
+        t=$(_ss_ticked "$name"); total=$(set -- ${_ss_chars[$name]}; echo $#)
+        if (( t == 0 )); then echo none; elif (( t == total )); then echo all; else echo some; fi
+    else
+        [[ "${_ss_sel[$name]}" == 1 ]] && echo all || echo none
+    fi
+}
+_ss_set() {     # _ss_set series 0|1
+    local c
+    if _ss_multi "$1"; then for c in ${_ss_chars[$1]}; do _ss_csel[$1|$c]=$2; done; else _ss_sel[$1]=$2; fi
+}
+_ss_label() {
+    local name="${_ss_names[$1]}" mark note="" t total
+    case "$(_ss_state "$name")" in all) mark='[*]' ;; some) mark='[-]' ;; *) mark='[ ]' ;; esac
+    if _ss_multi "$name"; then
+        t=$(_ss_ticked "$name"); total=$(set -- ${_ss_chars[$name]}; echo $#)
+        if (( t == total )); then note="  ($total characters)"; else note="  ($t of $total characters)"; fi
+    fi
+    [ "${_ss_kinds[$1]}" = nsfw ] && note+="  [nsfw only]"
+    printf '%s %s%s' "$mark" "$name" "$note"
+}
+_ss_toggle() {
+    local name="${_ss_names[$1]}"
+    if [ "$(_ss_state "$name")" = all ]; then _ss_set "$name" 0; else _ss_set "$name" 1; fi
+}
+_ss_all() {
+    local name any_off=0
+    for name in "${_ss_names[@]}"; do [ "$(_ss_state "$name")" = all ] || any_off=1; done
+    for name in "${_ss_names[@]}"; do _ss_set "$name" $(( any_off )); done
+}
+_ss_status() {
+    local name n=0
+    for name in "${_ss_names[@]}"; do [ "$(_ss_state "$name")" = none ] || n=$(( n + 1 )); done
+    printf '%d of %d series selected' "$n" "${#_ss_names[@]}"
+}
+# the character menu of one series
+_sc_label()  { local c="${_sc_list[$1]}"; [[ "${_ss_csel[$_sc_series|$c]}" == 1 ]] && printf '[*] %s' "$c" || printf '[ ] %s' "$c"; }
+_sc_toggle() { local k="$_sc_series|${_sc_list[$1]}"; _ss_csel[$k]=$(( 1 - _ss_csel[$k] )); }
+_sc_all()    { [ "$(_ss_state "$_sc_series")" = all ] && _ss_set "$_sc_series" 0 || _ss_set "$_sc_series" 1; }
+_sc_status() { printf '%s of %s characters selected' "$(_ss_ticked "$_sc_series")" "${#_sc_list[@]}"; }
+_ss_open() {
+    local name="${_ss_names[$1]}"
+    _ss_multi "$name" || return 0
+    _sc_series="$name"
+    read -r -a _sc_list <<< "${_ss_chars[$name]}"
+    _tui_checklist sub "Characters in $name" "up/down move   space toggle   a all/none   left or enter back" \
+        "${#_sc_list[@]}" _sc_label _sc_toggle "" _sc_all _sc_status
+}
+
+# _series_tui NAMES_ARRAY KINDS_ARRAY PICKED_ARRAY : the interactive menu. Fills PICKED and SERIES_EXCLUDE.
+_series_tui() {
+    local -n _in_names="$1" _in_kinds="$2" _picked="$3"
+    local -a _ss_names=("${_in_names[@]}") _ss_kinds=("${_in_kinds[@]}") _sc_list=()
+    local -A _ss_sel=() _ss_csel=() _ss_chars=()
+    local _sc_series="" name c saved old_int old_term msg=""
+    for name in "${_ss_names[@]}"; do
+        _ss_sel[$name]=1
+        if [ -n "${SERIES_CHARS[$name]:-}" ] && [ "$(set -- ${SERIES_CHARS[$name]}; echo $#)" -gt 1 ]; then
+            _ss_chars[$name]="${SERIES_CHARS[$name]}"
+            for c in ${SERIES_CHARS[$name]}; do _ss_csel[$name|$c]=1; done
+        fi
+    done
+
+    saved=$(stty -g 2>/dev/null)
+    old_int=$(trap -p SIGINT); old_term=$(trap -p SIGTERM)
+    _tui_leave() { printf '\e[?25h\e[?1049l'; [ -n "$saved" ] && stty "$saved" 2>/dev/null; }
+    trap '_tui_leave; echo; echo "Installation interrupted. Cleaning up..."; kill 0' SIGINT SIGTERM
+    stty -echo 2>/dev/null
+    printf '\e[?1049h\e[?25l'
+    while true; do
+        _tui_checklist main "Wallpaper series" \
+            "up/down move  space toggle  right open characters  a all/none  enter confirm" \
+            "${#_ss_names[@]}" _ss_label _ss_toggle _ss_open _ss_all _ss_status
+        [ "$(_ss_status | cut -d' ' -f1)" != 0 ] && break
+        printf '\e[H\e[J\n  Select at least one series (press any key)...'
+        IFS= read -rsn1 _ || break
+    done
+    _tui_leave
+    if [ -n "$old_int" ]; then eval "$old_int"; else trap - SIGINT; fi
+    if [ -n "$old_term" ]; then eval "$old_term"; else trap - SIGTERM; fi
+    unset -f _tui_leave
+
+    _picked=(); SERIES_EXCLUDE=()
+    for name in "${_ss_names[@]}"; do
+        [ "$(_ss_state "$name")" = none ] && continue
+        _picked+=("$name")
+        if _ss_multi "$name" && [ "$(_ss_state "$name")" = some ]; then
+            msg=""
+            for c in ${_ss_chars[$name]}; do [[ "${_ss_csel[$name|$c]}" == 1 ]] || msg+="${msg:+ }$c"; done
+            SERIES_EXCLUDE[$name]="$msg"
+        fi
+    done
 }
 
 _series_set_filtered() {   # SERIES_FILTERED when anything is left out
@@ -152,8 +299,8 @@ _series_set_filtered() {   # SERIES_FILTERED when anything is left out
 # callers can leave the copy untouched (no filter rules at all) in the "everything" case.
 select_series() {
     local -n _out="$1"; local root="$2" withNsfw="$3"; shift 3
-    local -a names=() kinds=() picked=() chars=()
-    local name kind i reply
+    local -a names=() kinds=() picked=()
+    local name kind
     SERIES_FILTERED=false; SERIES_EXCLUDE=()
     while IFS=$'\t' read -r name kind; do
         names+=("$name"); kinds+=("$kind")
@@ -163,36 +310,17 @@ select_series() {
     load_series_characters "$root" "$withNsfw" "$@"
 
     if [ -n "${WC_ANSWER_SERIES:-}" ]; then
-        if _series_resolve picked env "$WC_ANSWER_SERIES" "${names[@]}"; then
+        if _series_resolve picked "$WC_ANSWER_SERIES" "${names[@]}"; then
             _out=("${picked[@]}"); _series_set_filtered ${#names[@]}
             return 0
         fi
         echo "WC_ANSWER_SERIES did not match any available series, asking instead." >&2
     fi
-
-    echo ""
-    echo "Wallpaper series available (${#names[@]}):"
-    for i in "${!names[@]}"; do
-        read -r -a chars <<< "${SERIES_CHARS[${names[i]}]:-}"
-        local note=""
-        [ "${kinds[i]}" = nsfw ] && note=" [nsfw only]"
-        (( ${#chars[@]} > 1 )) && note+=" (${#chars[@]} characters)"
-        printf '%3d) %s%s\n' $((i + 1)) "${names[i]}" "$note"
-    done | { command -v column >/dev/null 2>&1 && column -c "${COLUMNS:-100}" || cat; }
-    while true; do
-        reply=all
-        read -r -p "Series to install (numbers, ranges like 3-7, names, 3:charA+charB for some characters, ?3 to list them; 'all' for everything) [all]: " reply || reply=all
-        [ -z "${reply//[[:space:]]/}" ] && reply=all
-        if [[ "$reply" =~ ^\?([0-9]+)$ ]] && (( BASH_REMATCH[1] >= 1 && BASH_REMATCH[1] <= ${#names[@]} )); then
-            name="${names[BASH_REMATCH[1]-1]}"
-            read -r -a chars <<< "${SERIES_CHARS[$name]:-}"
-            echo "Characters in $name:"
-            for i in "${!chars[@]}"; do printf '%3d) %s\n' $((i + 1)) "${chars[i]}"; done | { command -v column >/dev/null 2>&1 && column -c "${COLUMNS:-100}" || cat; }
-            continue
-        fi
-        _series_resolve picked interactive "$reply" "${names[@]}" && break
-        echo "Pick at least one valid series."
-    done
+    if [ ! -t 0 ] || [ ! -t 1 ] || [ "${TERM:-dumb}" = dumb ]; then
+        echo "No terminal to ask on: installing every series."
+        return 0
+    fi
+    _series_tui names kinds picked
     _out=("${picked[@]}"); _series_set_filtered ${#names[@]}
     return 0
 }

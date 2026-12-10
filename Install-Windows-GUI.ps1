@@ -83,13 +83,30 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 # 2. Setup (PowerShell 7 from here on): the repo's own modules do the detecting
 # =====================================================================================================
 $ErrorActionPreference = 'Stop'
+function Show-FatalError {
+    # Started by double-click the console is hidden, so a startup failure would leave nothing at all: show it and log it.
+    param($ErrorRecord)
+    $detail = "$($ErrorRecord.Exception.Message)`r`n`r`n$($ErrorRecord.ScriptStackTrace)"
+    $log = Join-Path ([System.IO.Path]::GetTempPath()) 'WallpaperChanger-gui-error.log'
+    try { Set-Content -LiteralPath $log -Value $detail -Encoding UTF8 } catch { }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.MessageBox]::Show("The installer window could not start:`r`n`r`n$($ErrorRecord.Exception.Message)`r`n`r`nDetails were saved to:`r`n$log", 'Wallpaper Changer installer', 'OK', 'Error')
+    }
+    catch { }
+}
 if (-not $NoUi -and -not $IsWindows) { throw 'This installer is for Windows. Use Install-Linux-GUI.py on Linux.' }
 $script:IsWin = [bool]$IsWindows
 $script:DefaultInstallDir = Join-Path $env:LOCALAPPDATA 'WallpaperChanger'
 $env:WALLPAPERCHANGER_HOME = $script:DefaultInstallDir      # so the modules read the real config of an existing install
-foreach ($m in 'WallpaperChanger.Common', 'Matugen', 'Dependencies', 'InstallerUi', 'Monitors', 'WallpaperSeries') {
-    Import-Module (Join-Path (Join-Path (Join-Path $script:Repo 'scripts-windows') 'lib') "$m.psm1") -Force -DisableNameChecking
+try {
+    foreach ($m in 'WallpaperChanger.Common', 'Matugen', 'Dependencies', 'InstallerUi', 'Monitors', 'WallpaperSeries') {
+        $modPath = Join-Path (Join-Path (Join-Path $script:Repo 'scripts-windows') 'lib') "$m.psm1"
+        if (-not (Test-Path -LiteralPath $modPath)) { throw "Missing file: $modPath (copy it from the update: scripts-windows\lib\$m.psm1)" }
+        Import-Module $modPath -Force -DisableNameChecking
+    }
 }
+catch { if (-not $NoUi) { Show-FatalError $_; exit 1 } else { throw } }
 
 # ---- what is on this machine ------------------------------------------------------------------------
 function Get-WizardFacts {
@@ -142,7 +159,12 @@ function Get-InstallPlan {
         $a += '-AspectRatios'; $a += (@($c.Ratios) -join ',')
         if ($c.Nsfw) { $a += '-IncludeNsfw' }
         if ($c.SeriesNeeded) {                                    # only when the series page was shown (more than one series)
-            if ($c.SeriesAll) { $a += '-AllSeries' } else { $a += '-Series'; $a += (@($c.Series) -join ',') }
+            if ($c.SeriesAll) { $a += '-AllSeries' }
+            else {
+                # 'series' = every character, 'series:charA+charB' = only those characters
+                $items = foreach ($n in @($c.Series)) { if ($c.SeriesPartial -and $c.SeriesPartial.ContainsKey($n)) { "${n}:" + (@($c.SeriesPartial[$n]) -join '+') } else { $n } }
+                $a += '-Series'; $a += (@($items) -join ',')
+            }
         }
     }
     else { $a += '-SkipWallpapers' }
@@ -171,6 +193,9 @@ function Get-InstallPlan {
             $shown = ($names | Select-Object -First 8) -join ', '
             if ($names.Count -gt 8) { $shown += " and $($names.Count - 8) more" }
             $s += "- Series: $($names.Count) of $($c.SeriesTotal) ($shown)"
+            if ($c.SeriesPartial -and $c.SeriesPartial.Count -gt 0) {
+                $s += "- Characters left out in $($c.SeriesPartial.Count) series (group wallpapers need all their characters)"
+            }
             $s += '  WARNING: files in those series folders that are not in the repo will be deleted (nsfw-* files never); other series are left alone'
         }
         else {
@@ -715,6 +740,9 @@ function Test-RatiosPage {
 }
 
 # ---- series page: a matrix of checkboxes that reflows with the window ------------------------------------
+# A series with more than one character gets an arrow that opens a drawer (a second, full-width matrix) with its
+# characters; the series checkbox then shows all / some / none of them. A group wallpaper is installed only when
+# every character in its file name is ticked.
 function Get-SelectedRatios {
     # The aspect ratios the ratios page ended up with (the only one when there is just one).
     param($Facts, $Pages)
@@ -725,7 +753,7 @@ function Get-SelectedRatios {
 
 function Get-SeriesCandidates {
     # Series available for the current source + ratios + NSFW choice, one entry per series however many ratios have it
-    # (NSFW-only series only when NSFW is on). Cached per choice. Empty when nothing will be copied.
+    # (NSFW-only series only when NSFW is on), and their characters. Cached per choice. Empty when nothing will be copied.
     param($Facts, $Pages)
     $r = $Pages.ratios.Ctl
     $c = $Pages.series.Ctl
@@ -736,116 +764,295 @@ function Get-SeriesCandidates {
     if ($c.CacheKey -ne $key) {
         $c.CacheKey = $key
         $c.Cache = @(Get-WallpaperSeries -Root $Facts.Source.Path -Ratios $ratios -IncludeNsfw:$nsfw)
+        $c.CharCache = Get-SeriesCharacters -Root $Facts.Source.Path -Ratios $ratios -IncludeNsfw:$nsfw
     }
     return @($c.Cache)
 }
 
+function Get-SeriesMultiChars {
+    # series -> characters, only for series with more than one character (those get an arrow and a drawer)
+    param($Pages)
+    $c = $Pages.series.Ctl
+    $out = @{}
+    foreach ($k in @($c.CharCache.Keys)) { if (@($c.CharCache[$k]).Count -gt 1) { $out[$k] = @($c.CharCache[$k]) } }
+    $out
+}
+
+function Get-SeriesTicked {
+    # The characters currently ticked in a series that has a drawer (everything until the user unticks something).
+    param($Pages, [string]$Name)
+    $c = $Pages.series.Ctl
+    $st = $c.CharState[$Name]
+    @($c.CharCache[$Name] | Where-Object { -not $st -or -not $st.ContainsKey($_) -or $st[$_] })
+}
+
 function Get-SeriesSelection {
-    # @{ Needed; Names; All; Total } : what the series page currently stands for.
+    # @{ Needed; Names; Partial; All; Total } : what the series page currently stands for. Partial maps a series to the
+    # characters that stay in, only for series narrowed to some of them.
     param($Facts, $Pages)
     $c = $Pages.series.Ctl
     $cand = @(Get-SeriesCandidates $Facts $Pages)
-    if ($cand.Count -le 1) { return @{ Needed = $false; Names = @(); All = $true; Total = $cand.Count } }
-    $names = @($cand | ForEach-Object { $_.Name } | Where-Object { -not $c.State.ContainsKey($_) -or $c.State[$_] })
-    @{ Needed = $true; Names = $names; All = ($names.Count -eq $cand.Count); Total = $cand.Count }
+    if ($cand.Count -le 1) { return @{ Needed = $false; Names = @(); Partial = @{}; All = $true; Total = $cand.Count } }
+    $multi = Get-SeriesMultiChars $Pages
+    $names = [System.Collections.Generic.List[string]]::new()
+    $partial = @{}
+    foreach ($s in $cand) {
+        $n = $s.Name
+        if ($multi.ContainsKey($n)) {
+            $t = @(Get-SeriesTicked $Pages $n)
+            if ($t.Count -eq 0) { continue }
+            $names.Add($n)
+            if ($t.Count -lt $multi[$n].Count) { $partial[$n] = $t }
+        }
+        elseif (-not $c.State.ContainsKey($n) -or $c.State[$n]) { $names.Add($n) }
+    }
+    @{ Needed = $true; Names = $names.ToArray(); Partial = $partial; All = ($names.Count -eq $cand.Count -and $partial.Count -eq 0); Total = $cand.Count }
+}
+
+function Get-PrettyCharacter {
+    # firstCharacter -> 'first character' (display only)
+    param([string]$Name)
+    ([regex]::Replace($Name, '([a-z0-9])([A-Z])', '$1 $2')).ToLowerInvariant()
 }
 
 function New-SeriesTile {
-    # One checkbox tile. Its size and the wrapping of its name are set by Update-SeriesLayout.
-    param([string]$Name, [string]$Kind, [bool]$Checked)
+    # One series tile (checkbox, wrapped name, optional notes and expander). Size and wrapping come from Set-TileMatrix.
+    param([string]$Name, [string]$Kind, [bool]$Multi)
     $tile = New-Ctl 'Panel' @{ Width = 220; Height = 44; BackColor = (New-SysColor 'Window') }
-    $check = New-Ctl 'CheckBox' @{ Text = ''; Left = 12; Top = 11; Width = 20; Height = 20; Checked = $Checked }
-    $name = New-Ctl 'Label' @{ Text = $Name; Left = 38; Top = 10; Width = 160; Height = 20; AutoSize = $false; UseMnemonic = $false; Font = (New-UiFont 'Segoe UI' 9 $true) }
+    $check = New-Ctl 'CheckBox' @{ Text = ''; Left = 12; Top = 11; Width = 20; Height = 20; AutoCheck = $false; ThreeState = $Multi }
+    $lbl = New-Ctl 'Label' @{ Text = $Name; Left = 38; Top = 8; Width = 160; Height = 20; AutoSize = $false; UseMnemonic = $false; Font = (New-UiFont 'Segoe UI' 9 $true) }
     $isNsfw = ($Kind -eq 'nsfw')
     $note = New-Ctl 'Label' @{ Text = $(if ($isNsfw) { 'NSFW only' } else { '' }); Left = 38; Top = 30; Width = 160; Height = 16; AutoSize = $false; Visible = $isNsfw }
-    foreach ($x in $check, $name, $note) { Add-Child $tile $x }
+    $countLbl = New-Ctl 'Label' @{ Text = ''; Left = 38; Top = 30; Width = 160; Height = 16; AutoSize = $false; Visible = $Multi }
+    $exp = New-Ctl 'Label' @{ Text = [string][char]0x25B8; Left = 190; Top = 6; Width = 26; Height = 24; AutoSize = $false; TextAlign = 'MiddleCenter'; Visible = $Multi; Font = (New-UiFont 'Segoe UI' 11) }
+    foreach ($x in $check, $lbl, $note, $countLbl, $exp) { Add-Child $tile $x }
     $tag = @{ Name = $Name; Check = $check; Card = $tile }
-    foreach ($x in $tile, $check, $name, $note) { $x.Tag = $tag }
-    foreach ($x in $tile, $name, $note) { On $x 'Click' { param($s, $e) Switch-CardCheck $s }; Set-HandCursor $x }
-    foreach ($x in $tile, $name, $note) { On $x 'MouseEnter' { Focus-SeriesScroll } }
+    foreach ($x in $tile, $check, $lbl, $note, $countLbl, $exp) { $x.Tag = $tag; Set-HandCursor $x }
+    foreach ($x in $tile, $check, $lbl, $note, $countLbl) { On $x 'Click' { param($s, $e) Switch-SeriesTile $s.Tag.Name } }
+    On $exp 'Click' { param($s, $e) Switch-SeriesDrawer $s.Tag.Name }
+    foreach ($x in $tile, $lbl, $note, $countLbl) { On $x 'MouseEnter' { Focus-SeriesScroll } }
     On $tile 'Paint' { param($s, $e) Paint-Card $s $e }
-    On $check 'CheckedChanged' { param($s, $e) Refresh-Ctl $s.Tag.Card; Set-SeriesState $s.Tag.Name ([bool]$s.Checked) }
     Enable-DoubleBuffer $tile
-    @{ Tile = $tile; Check = $check; Name = $Name; Label = $name; Note = $note }
+    @{ Tile = $tile; Check = $check; Name = $Name; Label = $lbl; Note = $note; CountLbl = $countLbl; Exp = $exp; Multi = $Multi; Expanded = $false; Drawer = $null }
+}
+
+function New-CharTile {
+    # One character tile inside a drawer.
+    param([string]$Serie, [string]$Char, [bool]$Checked)
+    $tile = New-Ctl 'Panel' @{ Width = 150; Height = 36; BackColor = (New-SysColor 'Window') }
+    $check = New-Ctl 'CheckBox' @{ Text = ''; Left = 10; Top = 8; Width = 20; Height = 20; Checked = $Checked }
+    $lbl = New-Ctl 'Label' @{ Text = (Get-PrettyCharacter $Char); Left = 34; Top = 8; Width = 100; Height = 20; AutoSize = $false; UseMnemonic = $false }
+    foreach ($x in $check, $lbl) { Add-Child $tile $x }
+    $tag = @{ Name = $Char; Serie = $Serie; Check = $check; Card = $tile }
+    foreach ($x in $tile, $check, $lbl) { $x.Tag = $tag }
+    foreach ($x in $tile, $lbl) { On $x 'Click' { param($s, $e) Switch-CardCheck $s }; Set-HandCursor $x }
+    On $tile 'Paint' { param($s, $e) Paint-Card $s $e }
+    On $check 'CheckedChanged' { param($s, $e) Refresh-Ctl $s.Tag.Card; Set-CharState $s.Tag.Serie $s.Tag.Name ([bool]$s.Checked) }
+    Enable-DoubleBuffer $tile
+    Refresh-Ctl $tile
+    @{ Tile = $tile; Check = $check; Name = $Char; Label = $lbl }
+}
+
+function New-SeriesDrawer {
+    # The panel under a series' row with all its characters (and All / None for just this series).
+    param([string]$Name, [string[]]$Chars)
+    $panel = New-Ctl 'Panel' @{ BorderStyle = 'FixedSingle'; Width = 400; Height = 100; BackColor = (New-SysColor 'Control'); Visible = $false }
+    $title = New-Ctl 'Label' @{ Text = "Characters in $Name"; Left = 12; Top = 14; AutoSize = $true; UseMnemonic = $false; Font = (New-UiFont 'Segoe UI' 9 $true) }
+    $none = New-Ctl 'Button' @{ Text = 'None'; Width = 70; Height = 26; Top = 10 }
+    $all = New-Ctl 'Button' @{ Text = 'All'; Width = 70; Height = 26; Top = 10 }
+    $grid = New-Ctl 'Panel' @{ Left = 12; Top = 44; Width = 100; Height = 10 }
+    foreach ($x in $title, $none, $all, $grid) { Add-Child $panel $x }
+    $st = $script:Pg.series.Ctl.CharState[$Name]
+    $tiles = @()
+    foreach ($ch in $Chars) {
+        $on = $true
+        if ($st -and $st.ContainsKey($ch)) { $on = [bool]$st[$ch] }
+        $t = New-CharTile $Name $ch $on
+        Add-Child $grid $t.Tile
+        $tiles += , $t
+    }
+    On $all 'Click' { param($s, $e) Set-SeriesAll $s.Tag $true }
+    On $none 'Click' { param($s, $e) Set-SeriesAll $s.Tag $false }
+    $all.Tag = $Name; $none.Tag = $Name
+    @{ Panel = $panel; Grid = $grid; Tiles = $tiles; All = $all; None = $none }
 }
 
 function Focus-SeriesScroll { try { [void]$script:Pg.series.Ctl.Scroll.Focus() } catch { } }
 
-function Set-SeriesState {
-    param([string]$Name, [bool]$On)
-    $script:Pg.series.Ctl.State[$Name] = $On
+function Set-CharState {
+    param([string]$Serie, [string]$Char, [bool]$On)
+    if ($script:SeriesUpdating) { return }
+    $c = $script:Pg.series.Ctl
+    if (-not $c.CharState.ContainsKey($Serie)) { $c.CharState[$Serie] = @{} }
+    $c.CharState[$Serie][$Char] = $On
+    Update-SeriesTileView $Serie
     Update-SeriesCount
 }
 
-function Update-SeriesCount {
+function Set-SeriesAll {
+    # Selects (or clears) a whole series: every character of it, or just the series when it has one character or none.
+    param([string]$Name, [bool]$On)
     $c = $script:Pg.series.Ctl
-    $total = @($c.Tiles).Count
-    $on = @($c.Tiles | Where-Object { $_.Check.Checked }).Count
-    $c.Count.Text = "$on of $total selected"
+    $multi = Get-SeriesMultiChars $script:Pg
+    if ($multi.ContainsKey($Name)) {
+        $st = @{}
+        foreach ($ch in $multi[$Name]) { $st[$ch] = $On }
+        $c.CharState[$Name] = $st
+        $rec = $c.TileMap[$Name]
+        if ($rec -and $rec.Drawer) {
+            $script:SeriesUpdating = $true
+            try { foreach ($t in $rec.Drawer.Tiles) { $t.Check.Checked = $On } } finally { $script:SeriesUpdating = $false }
+        }
+    }
+    else { $c.State[$Name] = $On }
+    Update-SeriesTileView $Name
+    Update-SeriesCount
 }
 
-function Set-AllSeries {
+function Switch-SeriesTile {
+    # A click on a series tile: everything on unless everything already is.
+    param([string]$Name)
+    $c = $script:Pg.series.Ctl
+    $multi = Get-SeriesMultiChars $script:Pg
+    if ($multi.ContainsKey($Name)) { $on = (@(Get-SeriesTicked $script:Pg $Name).Count -lt $multi[$Name].Count) }
+    else { $on = -not (-not $c.State.ContainsKey($Name) -or $c.State[$Name]) }
+    Set-SeriesAll $Name $on
+}
+
+function Set-AllSeriesTiles {
     param([bool]$On)
-    foreach ($t in @($script:Pg.series.Ctl.Tiles)) { $t.Check.Checked = $On }
+    foreach ($rec in @($script:Pg.series.Ctl.Tiles)) { Set-SeriesAll $rec.Name $On }
 }
 
-function Update-SeriesLayout {
-    # Lays the tiles out as a matrix for the current width: as many columns as fit (Get-SeriesGridColumns), equal-width cells,
-    # each name wrapped inside its cell (so a long name makes a taller row, never a wider column or a cut-off name), every
-    # row as tall as its tallest tile. Runs on every resize; does nothing when neither columns nor cell width changed.
+function Update-SeriesTileView {
+    param([string]$Name)
     $c = $script:Pg.series.Ctl
-    $tiles = @($c.Tiles)
-    if ($tiles.Count -eq 0) { return }
-    $gap = 10
-    $width = [Math]::Max(150, $c.Scroll.Width - (Get-ScrollBarWidth) - 6)       # independent of the scrollbar showing up
-    $cols = [int](Get-SeriesGridColumns -Width $width -Count $tiles.Count -MinTileWidth 210 -Gap $gap)
-    $cellW = [int][Math]::Floor(($width - $gap * ($cols - 1)) / $cols)
-    if ($cols -eq $c.LastCols -and $cellW -eq $c.LastCellW) { return }
-    $c.LastCols = $cols
-    $c.LastCellW = $cellW
-    $textW = [Math]::Max(40, $cellW - 38 - 12)
-    $c.Grid.SuspendLayout()
+    $rec = $c.TileMap[$Name]
+    if (-not $rec) { return }
+    if ($rec.Multi) {
+        $total = @($c.CharCache[$Name]).Count
+        $on = @(Get-SeriesTicked $script:Pg $Name).Count
+        $rec.CountLbl.Text = "$on of $total characters"
+        $rec.Check.CheckState = $(if ($on -eq 0) { 'Unchecked' } elseif ($on -eq $total) { 'Checked' } else { 'Indeterminate' })
+    }
+    else {
+        $rec.Check.CheckState = $(if (-not $c.State.ContainsKey($Name) -or $c.State[$Name]) { 'Checked' } else { 'Unchecked' })
+    }
+    Refresh-Ctl $rec.Tile
+}
+
+function Update-SeriesCount {
+    $sel = Get-SeriesSelection $script:Facts $script:Pg
+    $script:Pg.series.Ctl.CountLbl.Text = "$(@($sel.Names).Count) of $($sel.Total) selected"
+}
+
+function Switch-SeriesDrawer {
+    param([string]$Name)
+    $c = $script:Pg.series.Ctl
+    $rec = $c.TileMap[$Name]
+    if (-not $rec) { return }
+    $rec.Expanded = -not $rec.Expanded
+    if ($rec.Expanded -and -not $rec.Drawer) {
+        $multi = Get-SeriesMultiChars $script:Pg
+        $rec.Drawer = New-SeriesDrawer $Name @($multi[$Name])
+        Add-Child $c.Grid $rec.Drawer.Panel
+    }
+    if ($rec.Drawer) { $rec.Drawer.Panel.Visible = $rec.Expanded }
+    $rec.Exp.Text = $(if ($rec.Expanded) { [string][char]0x25BE } else { [string][char]0x25B8 })
+    Update-SeriesLayout -Force
+}
+
+function Set-TileMatrix {
+    # Places tiles as a matrix in a container $Width wide and returns the height used: as many columns as fit
+    # (Get-SeriesGridColumns), equal-width cells, each name wrapped inside its cell (a long name makes a taller row,
+    # never a wider column or a cut-off name), every row as tall as its tallest tile. With $WithDrawers an expanded
+    # series tile gets its drawer as a full-width row right under its row.
+    param($Tiles, [int]$Width, [int]$MinW, [int]$Gap, [int]$TextLeft, [bool]$WithDrawers)
+    $tiles = @($Tiles)
+    $cols = [int](Get-SeriesGridColumns -Width $Width -Count $tiles.Count -MinTileWidth $MinW -Gap $Gap)
+    $cellW = [int][Math]::Floor(($Width - $Gap * ($cols - 1)) / $cols)
     $y = 0
     for ($i = 0; $i -lt $tiles.Count; $i += $cols) {
         $row = @($tiles[$i..([Math]::Min($i + $cols, $tiles.Count) - 1)])
-        $rowH = 44
+        $rowH = 36
         foreach ($t in $row) {
+            $right = $(if ($t.Multi) { 36 } else { 12 })
+            $textW = [Math]::Max(40, $cellW - $TextLeft - $right)
             $t.Label.Width = $textW
             $lh = Measure-LabelHeight $t.Label $textW
             $t.Label.Height = $lh
-            $need = 10 + $lh + 10
-            if ($t.Note.Visible) { $t.Note.Width = $textW; $t.Note.Top = 10 + $lh; $need += 16 }
-            $rowH = [Math]::Max($rowH, $need)
+            $ty = 8 + $lh
+            foreach ($extra in @($t.Note, $t.CountLbl)) {
+                if ($extra -and $extra.Visible) { $extra.Width = $textW; $extra.Top = $ty; $ty += 16 }
+            }
+            $rowH = [Math]::Max($rowH, $ty + 8)
         }
-        for ($k = 0; $k -lt $row.Count; $k++) { $row[$k].Tile.SetBounds($k * ($cellW + $gap), $y, $cellW, $rowH) }
-        foreach ($t in $row) { Refresh-Ctl $t.Tile }
-        $y += $rowH + $gap
+        for ($k = 0; $k -lt $row.Count; $k++) {
+            $row[$k].Tile.SetBounds($k * ($cellW + $Gap), $y, $cellW, $rowH)
+            if ($row[$k].Exp) { $row[$k].Exp.Left = $cellW - 32 }
+            Refresh-Ctl $row[$k].Tile
+        }
+        $y += $rowH + $Gap
+        if ($WithDrawers) {
+            foreach ($t in $row) {
+                if ($t.Drawer -and $t.Expanded) { $y += (@(Set-DrawerLayout $t.Drawer $Width $y)[-1]) + $Gap }
+            }
+        }
     }
+    [Math]::Max(1, $y - $Gap)
+}
+
+function Set-DrawerLayout {
+    # Sizes a drawer for the width it spans and returns its height.
+    param($Drawer, [int]$Width, [int]$Top)
+    $inner = [Math]::Max(120, $Width - 26)
+    $h = @(Set-TileMatrix $Drawer.Tiles $inner 150 8 34 $false)[-1]
+    $Drawer.Grid.SetBounds(12, 46, $inner, $h)
+    $total = 46 + $h + 12
+    $Drawer.Panel.SetBounds(0, $Top, $Width, $total)
+    $Drawer.None.Left = $Width - 12 - 70 - 2
+    $Drawer.All.Left = $Drawer.None.Left - 8 - 70
+    $total
+}
+
+function Update-SeriesLayout {
+    # Lays the whole matrix out for the current width. Runs on every resize and whenever a drawer opens or closes.
+    param([switch]$Force)
+    # Resize / VisibleChanged fire while the wizard is still being built, before $script:Pg exists: nothing to lay out yet.
+    if (-not $script:Pg -or -not $script:Pg.series) { return }
+    $c = $script:Pg.series.Ctl
+    $tiles = @($c.Tiles | Where-Object { $_ })
+    if ($tiles.Count -eq 0) { return }
+    $width = [Math]::Max(150, $c.Scroll.Width - (Get-ScrollBarWidth) - 6)       # independent of the scrollbar showing up
+    if (-not $Force -and $width -eq $c.LastWidth) { return }
+    $c.LastWidth = $width
+    $c.Grid.SuspendLayout()
+    $h = @(Set-TileMatrix $tiles $width 210 10 38 $true)[-1]
     $c.Grid.Width = $width
-    $c.Grid.Height = [Math]::Max(1, $y - $gap)
+    $c.Grid.Height = $h
     $c.Grid.ResumeLayout()
 }
 
 function New-SeriesPage($facts) {
     $body = New-Ctl 'Panel' @{ Dock = 'Fill'; Padding = (New-Pad 16) }
-    $c = @{ Tiles = @(); State = @{}; CacheKey = $null; Cache = @(); BuiltKey = $null; LastCols = 0; LastCellW = 0 }
-    $c.Title = New-Ctl 'Label' @{ Text = 'Series to install'; Dock = 'Fill'; TextAlign = 'MiddleLeft'; Font = (New-UiFont 'Segoe UI' 9 $true) }
-    $c.Count = New-Ctl 'Label' @{ Text = ''; Dock = 'Right'; Width = 130; TextAlign = 'MiddleRight' }
+    $c = @{ Tiles = @(); TileMap = @{}; State = @{}; CharState = @{}; CacheKey = $null; Cache = @(); CharCache = @{}; BuiltKey = $null; LastWidth = 0 }
+    $c.Title = New-Ctl 'Label' @{ Text = 'Series to install (use the arrow to pick individual characters)'; Dock = 'Fill'; TextAlign = 'MiddleLeft'; Font = (New-UiFont 'Segoe UI' 9 $true) }
+    $c.CountLbl = New-Ctl 'Label' @{ Text = ''; Dock = 'Right'; Width = 130; TextAlign = 'MiddleRight' }
     $c.All = New-Ctl 'Button' @{ Text = 'Select all'; Dock = 'Right'; Width = 100 }
     $c.None = New-Ctl 'Button' @{ Text = 'Select none'; Dock = 'Right'; Width = 100 }
     $c.Bar = New-Ctl 'Panel' @{ Dock = 'Top'; Height = 34 }
-    foreach ($x in $c.Title, $c.Count, $c.All, $c.None) { Add-Child $c.Bar $x }             # fill first, then the edges
+    foreach ($x in $c.Title, $c.CountLbl, $c.All, $c.None) { Add-Child $c.Bar $x }             # fill first, then the edges
     $c.Scroll = New-Ctl 'Panel' @{ Dock = 'Fill'; AutoScroll = $true; BackColor = (New-SysColor 'Control') }
     $c.Grid = New-Ctl 'Panel' @{ Left = 0; Top = 6; Width = 200; Height = 10 }
     Add-Child $c.Scroll $c.Grid
     foreach ($x in $c.Scroll, $c.Bar) { Add-Child $body $x }                                 # fill first, then the edge
     Enable-Focusable $c.Scroll
     foreach ($x in $c.Scroll, $c.Grid) { On $x 'MouseEnter' { Focus-SeriesScroll } }
-    On $c.All 'Click' { Set-AllSeries $true }
-    On $c.None 'Click' { Set-AllSeries $false }
+    On $c.All 'Click' { Set-AllSeriesTiles $true }
+    On $c.None 'Click' { Set-AllSeriesTiles $false }
     On $c.Scroll 'Resize' { Update-SeriesLayout }
     On $body 'VisibleChanged' { Update-SeriesLayout }
-    @{ Key = 'series'; Title = 'Wallpaper series'; Subtitle = 'Choose which series to install'; Panel = $body; Ctl = $c
+    @{ Key = 'series'; Title = 'Wallpaper series'; Subtitle = 'Choose which series (and characters) to install'; Panel = $body; Ctl = $c
         OnShow = { Show-SeriesPage }; Validate = { Test-SeriesPage }; Skip = { Test-SeriesPageSkipped } }
 }
 
@@ -859,21 +1066,22 @@ function Show-SeriesPage {
     $c = $script:Pg.series.Ctl
     $cand = @(Get-SeriesCandidates $script:Facts $script:Pg)
     if ($c.BuiltKey -ne $c.CacheKey) {
-        foreach ($t in @($c.Tiles)) { $t.Tile.Dispose() }
+        foreach ($t in @($c.Tiles)) { if ($t.Drawer) { $t.Drawer.Panel.Dispose() }; $t.Tile.Dispose() }
         Clear-Children $c.Grid
+        $multi = Get-SeriesMultiChars $script:Pg
         $list = [System.Collections.Generic.List[object]]::new()
+        $c.TileMap = @{}
         foreach ($s in $cand) {
-            $on = $true
-            if ($c.State.ContainsKey($s.Name)) { $on = [bool]$c.State[$s.Name] }
-            $t = New-SeriesTile $s.Name $s.Kind $on
+            $t = New-SeriesTile $s.Name $s.Kind ([bool]$multi.ContainsKey($s.Name))
             Add-Child $c.Grid $t.Tile
             $list.Add($t)
+            $c.TileMap[$s.Name] = $t
         }
         $c.Tiles = $list.ToArray()
         $c.BuiltKey = $c.CacheKey
+        foreach ($t in $c.Tiles) { Update-SeriesTileView $t.Name }
     }
-    $c.LastCols = 0
-    Update-SeriesLayout
+    Update-SeriesLayout -Force
     Update-SeriesCount
 }
 
@@ -949,7 +1157,7 @@ function Get-WizardChoices {
     @{
         InstallDir = $facts.InstallDir; ConfigExists = [bool]$facts.ConfigExists; WallpaperDir = $w.Dir.Text.Trim()
         Sync = $sync; Ratios = $ratios; Nsfw = [bool]($sync -and $r.Nsfw.Checked -and $r.NsfwCard.Visible)
-        SeriesNeeded = [bool]($sync -and $sr.Needed); Series = @($sr.Names); SeriesAll = [bool]$sr.All; SeriesTotal = [int]$sr.Total
+        SeriesNeeded = [bool]($sync -and $sr.Needed); Series = @($sr.Names); SeriesPartial = $sr.Partial; SeriesAll = [bool]$sr.All; SeriesTotal = [int]$sr.Total
         Matugen = [bool]$p.Matugen.Checked; Ahk = [bool]$p.Ahk.Checked; Python = [bool]$p.Python.Checked; FilePilot = [bool]$p.FilePilot.Checked
         BuildCache = [bool]$x.BuildCache.Checked; CacheWatcher = [bool]$x.CacheWatcher.Checked
         Hotkeys = [bool]$x.Hotkeys.Checked; OpenRgbTask = [bool]$x.OpenRgbTask.Checked
@@ -1254,10 +1462,13 @@ function Hide-ConsoleIfAlone {
 
 function Start-Wizard {
     Hide-ConsoleIfAlone
-    Initialize-UiFacade
-    $splash = Show-Splash 'Checking your system...'
-    try { $facts = Get-WizardFacts } finally { Close-Splash $splash }
-    $w = New-Wizard $facts
+    try {
+        Initialize-UiFacade
+        $splash = Show-Splash 'Checking your system...'
+        try { $facts = Get-WizardFacts } finally { Close-Splash $splash }
+        $w = New-Wizard $facts
+    }
+    catch { Show-FatalError $_; exit 1 }
     Show-Form $w.Form
     if ($w.Run -and $w.Run.Done -and $w.Run.ExitCode -ne 0) { exit $w.Run.ExitCode }
 }

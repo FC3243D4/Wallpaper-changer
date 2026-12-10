@@ -19,6 +19,8 @@
 .PARAMETER AllAspectRatios     Install every aspect ratio the repo has (skips the checklist).
 .PARAMETER Series              Only install these wallpaper series, e.g. -Series frieren,oshi-no-ko (skips the checklist). Only
                                relevant when more than one series is available for the chosen ratios / NSFW choice.
+                               'series:charA+charB' takes only those characters of a series; a wallpaper is installed only
+                               if ALL its characters are selected (file names: [nsfw-]firstCharacter-secondCharacter-n.ext).
 .PARAMETER AllSeries           Install every series (skips the checklist).
 .PARAMETER BuildCache          Pre-generate thumbnails and accent colors right away (otherwise you are asked).
 .PARAMETER CacheWatcher        Keep those caches up to date in the background from login (otherwise you are asked).
@@ -181,8 +183,11 @@ if ($wallSrc -and -not $SkipWallpapers -and -not $NonInteractive) {
             Set-WcConfigValue -Name aspectRatios -Value $chosen
 
             $seriesAvailable = @(Get-WallpaperSeries -Root $wallSrc -Ratios $chosen -IncludeNsfw:$withNsfw)
-            $seriesChosen = @(Select-Series -Available $seriesAvailable -Requested $Series -All:$AllSeries -NonInteractive:$NonInteractive)
-            $allSeriesChosen = $seriesChosen.Count -ge $seriesAvailable.Count     # also true with 0 or 1 series: nothing to filter
+            $seriesCharacters = @{}
+            if ($seriesAvailable.Count -gt 1) { $seriesCharacters = Get-SeriesCharacters -Root $wallSrc -Ratios $chosen -IncludeNsfw:$withNsfw }
+            $seriesChosen = @(Select-Series -Available $seriesAvailable -Characters $seriesCharacters -Requested $Series -All:$AllSeries -NonInteractive:$NonInteractive)
+            # nothing to filter: every series with every character (also true with 0 or 1 series)
+            $allSeriesChosen = ($seriesChosen.Count -ge $seriesAvailable.Count) -and (@($seriesChosen | Where-Object { $_.Characters }).Count -eq 0)
 
             foreach ($ratio in $chosen) {
                 if ($allSeriesChosen) {
@@ -196,12 +201,23 @@ if ($wallSrc -and -not $SkipWallpapers -and -not $NonInteractive) {
                 }
                 # Only the picked series: each is mirrored on its own, so series that are not picked
                 # (and any other folder already in the ratio folder) are never touched.
-                foreach ($serie in $seriesChosen) {
+                foreach ($pick in $seriesChosen) {
+                    $serie = $pick.Name
                     $sfwFrom = Join-Path (Join-Path $sfwRoot $ratio) $serie
                     $nsfwFrom = Join-Path (Join-Path $nsfwRoot $ratio) $serie
                     $to = Join-Path (Join-Path $WallpaperDir $ratio) $serie
-                    if (Test-Path -LiteralPath $sfwFrom -PathType Container) { Invoke-Robocopy $sfwFrom $to @('/MIR', '/XF', 'nsfw-*') }
-                    if ($withNsfw -and (Test-Path -LiteralPath $nsfwFrom -PathType Container)) { Invoke-Robocopy $nsfwFrom $to @('/E') }
+                    # Characters left out: skip every file with one of them as first, middle or (after nsfw-) any part of its
+                    # name, so a group wallpaper goes as soon as one of its characters is not selected. Skipped files already
+                    # on disk are kept (robocopy never deletes what /XF excludes).
+                    $skip = @()
+                    if ($pick.Characters) {
+                        foreach ($c in @($seriesCharacters[$serie] | Where-Object { $_ -notin $pick.Characters })) { $skip += "$c-*"; $skip += "*-$c-*" }
+                        if (($skip -join ' ').Length -gt 30000) { throw "Too many characters left out in '$serie' for one robocopy call; select fewer series or use -AllSeries." }
+                    }
+                    if (Test-Path -LiteralPath $sfwFrom -PathType Container) { Invoke-Robocopy $sfwFrom $to (@('/MIR', '/XF', 'nsfw-*') + $skip) }
+                    if ($withNsfw -and (Test-Path -LiteralPath $nsfwFrom -PathType Container)) {
+                        Invoke-Robocopy $nsfwFrom $to $(if ($skip.Count -gt 0) { @('/E', '/XF') + $skip } else { @('/E') })
+                    }
                 }
                 Write-Step "Synced $ratio wallpapers ($($seriesChosen.Count) of $($seriesAvailable.Count) series)."
             }

@@ -30,9 +30,11 @@ Every question can be answered in advance with an environment variable, which is
 how Install-Linux-GUI.py drives this script: WC_ANSWER_<KEY>=y|n for DELETE_CONFIG_DIR,
 COPY_SCRIPTS, DELETE_WALLPAPERS_DIR, COPY_WALLPAPERS, CREATE_PICTURES_DIR, CLONE_OFFER,
 NSFW and APPLY_NOW; WC_ANSWER_RATIOS="16-9 21-9" for the aspect ratios;
-WC_ANSWER_SERIES for the wallpaper series (one exact series name per line, or ALL;
-only asked when more than one series is available); and ZEN_HOTRELOAD_AUTO=yes|no
-for Zen. Unset ones are asked as usual.
+WC_ANSWER_SERIES for the wallpaper series (one entry per line: "series" for every
+character or "series:charA+charB" for only those characters, or ALL; only asked when
+more than one series is available); and ZEN_HOTRELOAD_AUTO=yes|no for Zen. A wallpaper
+named [nsfw-]char1-char2-n.ext is installed only if all its characters are selected.
+Unset ones are asked as usual.
 EOF
 }
 

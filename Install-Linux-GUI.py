@@ -112,7 +112,7 @@ from PyQt6.QtGui import QFontDatabase, QPainter, QPalette
 from PyQt6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog,
                              QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
                              QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QRadioButton, QTextBrowser,
-                             QVBoxLayout, QWidget, QWizard, QWizardPage, QSizePolicy, QScrollArea)
+                             QVBoxLayout, QWidget, QWizard, QWizardPage, QSizePolicy, QScrollArea, QToolButton)
 
 HOME = Path.home()
 CONFIG_DIR = HOME / ".config" / "WallpaperChanger"
@@ -184,6 +184,32 @@ def query_series(src: Path, ratios: list, with_nsfw: bool) -> list:
         if name:
             items.append((name, kind or "sfw"))
     return items
+
+
+CHARS_QUERY = r"""
+source "$1/SeriesSelect.sh" || exit 1
+root="$2"; nsfw="$3"; shift 3
+list_series_characters "$root" "$nsfw" "$@"
+"""
+
+
+def query_characters(src: Path, ratios: list, with_nsfw: bool) -> dict:
+    """{series: [character, ...]}, from the file names (the installer's own list_series_characters)."""
+    if not ratios:
+        return {}
+    out = subprocess.run(["bash", "-c", CHARS_QUERY, "bash", str(SUPPORT), str(src), yn(with_nsfw), *ratios],
+                         cwd=REPO, capture_output=True, text=True).stdout
+    chars = {}
+    for line in out.splitlines():
+        serie, _, ch = line.partition("\t")
+        if serie and ch:
+            chars.setdefault(serie, []).append(ch)
+    return {k: sorted(v, key=str.lower) for k, v in chars.items()}
+
+
+def pretty_character(name: str) -> str:
+    """firstCharacter -> 'first character' (display only; the real name is what gets sent)."""
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).lower()
 
 
 ZWSP = "\u200b"
@@ -632,52 +658,136 @@ class RatioGrid(QWidget):
 
 
 
-class SeriesTile(QFrame):
-    """Selectable tile for one wallpaper series: checkbox + name that wraps onto several lines."""
+class SeriesCheck(QCheckBox):
+    """Series checkbox that can show 'some characters' (partially checked); clicking always means all or none."""
 
-    def __init__(self, name: str, kind: str, checked: bool, parent=None):
+    def nextCheckState(self):
+        self.setCheckState(Qt.CheckState.Unchecked if self.checkState() == Qt.CheckState.Checked
+                           else Qt.CheckState.Checked)
+
+
+def _wrapped_name_label(text: str, bold: bool) -> QLabel:
+    lab = label(wrappable(text), wrap=True, bold=bold)
+    # Width comes only from the grid (Ignored), never from the text; height follows the width.
+    pol = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    pol.setHeightForWidth(True)
+    lab.setSizePolicy(pol)
+    lab.setMinimumWidth(1)
+    lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    return lab
+
+
+class SeriesTile(QFrame):
+    """Selectable tile for one wallpaper series: checkbox + name that wraps onto several lines. A series
+    with more than one character also gets an expander (the drawer with the characters is owned by the grid)
+    and its checkbox shows all / some / none of the characters."""
+
+    allToggled = pyqtSignal(bool)        # the checkbox / tile was clicked: select (True) or clear (False) everything
+    expandToggled = pyqtSignal(bool)
+
+    def __init__(self, name: str, kind: str, n_chars: int, parent=None):
         super().__init__(parent)
         self.name = name
+        self.n_chars = n_chars
+        self.drawer = None               # CharPanel, created on first expand
+        self.expanded = False
         self.setObjectName("SeriesTile")
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(name)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setContentsMargins(12, 8, 8, 8)
         lay.setSpacing(10)
 
-        self.checkbox = QCheckBox()
-        self.checkbox.setChecked(checked)
+        self.checkbox = SeriesCheck()
+        self.checkbox.setTristate(n_chars > 1)
+        self.checkbox.clicked.connect(lambda _c=False: self.allToggled.emit(
+            self.checkbox.checkState() != Qt.CheckState.Unchecked))
         lay.addWidget(self.checkbox, 0, Qt.AlignmentFlag.AlignTop)
 
         col = QVBoxLayout()
         col.setSpacing(2)
-        self.name_lbl = label(wrappable(name), wrap=True, bold=True)
-        # Width comes only from the grid (Ignored), never from the text; height follows the width.
-        pol = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        pol.setHeightForWidth(True)
-        self.name_lbl.setSizePolicy(pol)
-        self.name_lbl.setMinimumWidth(1)
-        col.addWidget(self.name_lbl)
+        col.addWidget(_wrapped_name_label(name, bold=True))
         if kind == "nsfw":
             col.addWidget(label("NSFW only", wrap=False, point_delta=-1))
+        self.count_lbl = label("", wrap=False, point_delta=-1)
+        self.count_lbl.setVisible(n_chars > 1)
+        col.addWidget(self.count_lbl)
         col.addStretch(1)
         lay.addLayout(col, 1)
 
-        self.checkbox.toggled.connect(self._sync_state)
-        self._sync_state(checked)
+        self.expander = QToolButton()
+        self.expander.setArrowType(Qt.ArrowType.RightArrow)
+        self.expander.setAutoRaise(True)
+        self.expander.setCheckable(True)
+        self.expander.setToolTip("Choose individual characters")
+        self.expander.setVisible(n_chars > 1)
+        self.expander.toggled.connect(self._on_expand)
+        lay.addWidget(self.expander, 0, Qt.AlignmentFlag.AlignTop)
 
-    def isChecked(self) -> bool:
-        return self.checkbox.isChecked()
+    def _on_expand(self, on: bool):
+        self.expanded = on
+        self.expander.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+        self.expandToggled.emit(on)
 
-    def setChecked(self, checked: bool):
+    def set_progress(self, ticked: int, total: int):
+        """Show how many of the series' characters are ticked (or plain checked / unchecked for a series without a drawer)."""
+        if total > 1:
+            state = (Qt.CheckState.Unchecked if ticked == 0 else
+                     Qt.CheckState.Checked if ticked == total else Qt.CheckState.PartiallyChecked)
+            self.count_lbl.setText(f"{ticked} of {total} characters")
+        else:
+            state = Qt.CheckState.Checked if ticked else Qt.CheckState.Unchecked
+        self.checkbox.blockSignals(True)
+        self.checkbox.setCheckState(state)
+        self.checkbox.blockSignals(False)
+        self.setProperty("selected", ticked > 0)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and not self.expander.underMouse():
+            self.checkbox.click()
+        super().mousePressEvent(event)
+
+
+class CharTile(QFrame):
+    """One character inside a series drawer."""
+
+    toggled = pyqtSignal(bool)
+
+    def __init__(self, name: str, checked: bool, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self.setObjectName("CharTile")
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(name)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(8)
+        self.checkbox = QCheckBox()
         self.checkbox.setChecked(checked)
+        self.checkbox.toggled.connect(self._changed)
+        lay.addWidget(self.checkbox, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addWidget(_wrapped_name_label(pretty_character(name), bold=False), 1)
+        self._style(checked)
 
-    def _sync_state(self, checked: bool):
+    def _style(self, checked: bool):
         self.setProperty("selected", checked)
         self.style().unpolish(self)
         self.style().polish(self)
+
+    def _changed(self, checked: bool):
+        self._style(checked)
+        self.toggled.emit(checked)
+
+    def set_checked_silently(self, checked: bool):
+        self.checkbox.blockSignals(True)
+        self.checkbox.setChecked(checked)
+        self.checkbox.blockSignals(False)
+        self._style(checked)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -686,36 +796,35 @@ class SeriesTile(QFrame):
 
 
 class SeriesGrid(QWidget):
-    """Matrix of series tiles. The number of columns follows the width (and so the rows follow the
-    count), recomputed whenever the window is resized; columns are equal width, so a long name
-    wraps instead of stretching its column."""
+    """Matrix of tiles. The number of columns follows the width (and so the rows follow the count),
+    recomputed whenever the window is resized; columns are equal width, so a long name wraps instead of
+    stretching its column. A tile that is expanded gets its `drawer` as a full-width row right below its row."""
 
-    MIN_TILE_W = 210
-
-    def __init__(self, tiles: list, parent=None):
+    def __init__(self, tiles: list, min_tile_w: int = 210, parent=None):
         super().__init__(parent)
         self.tiles = tiles
+        self.min_tile_w = min_tile_w
         self._cols = 0
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setSpacing(10)
         for t in tiles:
             t.setParent(self)
-        self._relayout(force=True)
+        self.relayout(force=True)
 
     def columns(self) -> int:
         return self._cols
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._relayout()
+        self.relayout()
 
-    def _relayout(self, force: bool = False):
+    def relayout(self, force: bool = False):
         if not self.tiles:
             return
         spacing = self.grid.horizontalSpacing()
         avail = max(self.width(), 1)
-        cols = max(1, min(len(self.tiles), (avail + spacing) // (self.MIN_TILE_W + spacing)))
+        cols = max(1, min(len(self.tiles), (avail + spacing) // (self.min_tile_w + spacing)))
         if cols == self._cols and not force:
             return
         self._cols = cols
@@ -723,14 +832,49 @@ class SeriesGrid(QWidget):
             self.grid.takeAt(0)
         for c in range(self.grid.columnCount()):
             self.grid.setColumnStretch(c, 0)
-        for idx, tile in enumerate(self.tiles):
-            r, c = divmod(idx, cols)
-            self.grid.addWidget(tile, r, c)
+        for t in self.tiles:
+            drawer = getattr(t, "drawer", None)
+            if drawer is not None:
+                drawer.hide()
+        row = 0
+        for start in range(0, len(self.tiles), cols):
+            chunk = self.tiles[start:start + cols]
+            for c, tile in enumerate(chunk):
+                self.grid.addWidget(tile, row, c)
+            row += 1
+            for tile in chunk:
+                drawer = getattr(tile, "drawer", None)
+                if drawer is not None and tile.expanded:
+                    self.grid.addWidget(drawer, row, 0, 1, cols)
+                    drawer.show()
+                    row += 1
         for c in range(cols):
             self.grid.setColumnStretch(c, 1)
             self.grid.setColumnMinimumWidth(c, 0)
         self.grid.invalidate()
         self.updateGeometry()
+
+
+class CharPanel(QFrame):
+    """Drawer under an expanded series: its characters as a reflowing matrix, with select all / none."""
+
+    def __init__(self, series: str, chars: list, state: dict, parent=None):
+        super().__init__(parent)
+        self.setObjectName("CharPanel")
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.tiles = [CharTile(c, state.get(c, True)) for c in chars]
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(8)
+        bar = QHBoxLayout()
+        bar.addWidget(label(f"Characters in {pretty_character(series)}", bold=True), 1)
+        self.all_btn = QPushButton("All")
+        self.none_btn = QPushButton("None")
+        bar.addWidget(self.all_btn)
+        bar.addWidget(self.none_btn)
+        lay.addLayout(bar)
+        self.grid = SeriesGrid(self.tiles, min_tile_w=160)
+        lay.addWidget(self.grid)
 
 
 class ScrollPage(QWizardPage):
@@ -1169,6 +1313,7 @@ class OptionsPage(ScrollPage):
         self.q = None
         self.src = None
         self._series_cache = {}
+        self._chars_cache = {}
 
     def _clear_layout(self, layout):
         while layout.count():
@@ -1190,6 +1335,7 @@ class OptionsPage(ScrollPage):
         self.q = q
         self.src = src
         self._series_cache = {}
+        self._chars_cache = {}
         self.setSubTitle("Review detected displays, select aspect ratios, and choose wallpaper sets.")
 
         suggested = q["suggested"] or qt_screen_fallback(src, q["ratios"])
@@ -1267,6 +1413,16 @@ class OptionsPage(ScrollPage):
             self._series_cache[key] = query_series(self.src, ratios, nsfw)
         return self._series_cache[key]
 
+    def series_characters(self) -> dict:
+        """{series: [characters]} for the same ratio + NSFW choice (NSFW-only characters only when NSFW is on)."""
+        if not self.q or self.src is None:
+            return {}
+        ratios, nsfw = self.chosen_ratios(), self.nsfw_selected()
+        key = (str(self.src), nsfw, tuple(ratios))
+        if key not in self._chars_cache:
+            self._chars_cache[key] = query_characters(self.src, ratios, nsfw)
+        return self._chars_cache[key]
+
     def validatePage(self):
         if self.tiles and not self.chosen_ratios():
             QMessageBox.information(self, "Aspect ratios", "Select at least one aspect ratio.")
@@ -1283,21 +1439,24 @@ class OptionsPage(ScrollPage):
 
 
 class SeriesPage(ScrollPage):
-    """Which wallpaper series to install. Only shown when more than one is available for the chosen
-    aspect ratios and NSFW setting; the list is rebuilt every time the page is entered."""
+    """Which wallpaper series to install, and for series with several characters which characters. Only shown
+    when more than one series is available for the chosen aspect ratios and NSFW setting; rebuilt every time
+    the page is entered. A group wallpaper (rem-ram-1.png) is installed only if all its characters are ticked."""
 
     def __init__(self):
         super().__init__()
         self.setTitle("Wallpaper series")
-        self.setSubTitle("Choose which series to install. Only series available for your aspect ratios "
-                         "and NSFW choice are listed.")
+        self.setSubTitle("Choose which series to install. Series with several characters have an arrow to pick "
+                         "individual characters. Only what your aspect ratios and NSFW choice offer is listed.")
         # a stable viewport width: an appearing scrollbar must not change the column count and flip-flop
         self.area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.lay = QVBoxLayout(self.body)
         self.lay.setSpacing(12)
         self.tiles = []
         self.grid = None
-        self._state = {}            # name -> ticked; survives going back and forth
+        self._sel = {}              # series (one character or none) -> ticked; survives going back and forth
+        self._csel = {}             # series (several characters) -> {character: ticked}
+        self._chars = {}            # series -> [characters] when there is more than one
         self._names = []
         self.count_lbl = QLabel()
 
@@ -1311,14 +1470,43 @@ class SeriesPage(ScrollPage):
         while layout.count():
             item = layout.takeAt(0)
             if item.widget():
-                item.widget().deleteLater()
+                w = item.widget()
+                w.hide()                  # gone at once, not only when the event loop gets to deleteLater
+                w.setParent(None)
+                w.deleteLater()
             elif item.layout():
                 self._clear_layout(item.layout())
 
+    # --- state helpers -------------------------------------------------------------------------
+    def _multi(self, name: str) -> bool:
+        return name in self._chars
+
+    def _ticked(self, name: str) -> list:
+        cs = self._csel.get(name, {})
+        return [c for c in self._chars.get(name, []) if cs.get(c, True)]
+
+    def _on(self, name: str) -> bool:
+        return bool(self._ticked(name)) if self._multi(name) else self._sel.get(name, True)
+
+    def _tile(self, name: str):
+        return next((t for t in self.tiles if t.name == name), None)
+
+    def _refresh_tile(self, name: str):
+        tile = self._tile(name)
+        if tile is None:
+            return
+        if self._multi(name):
+            tile.set_progress(len(self._ticked(name)), len(self._chars[name]))
+        else:
+            tile.set_progress(1 if self._sel.get(name, True) else 0, 1)
+
+    # --- build -----------------------------------------------------------------------------------
     def initializePage(self):
         self._clear_layout(self.lay)
         items = self._opts().series_candidates()
+        all_chars = self._opts().series_characters()
         self._names = [n for n, _k in items]
+        self._chars = {n: all_chars[n] for n in self._names if len(all_chars.get(n, [])) > 1}
         self.tiles = []
 
         self.count_lbl = QLabel()
@@ -1335,27 +1523,71 @@ class SeriesPage(ScrollPage):
         self.lay.addLayout(bar)
 
         for name, kind in items:
-            tile = SeriesTile(name, kind, self._state.get(name, True))
-            tile.checkbox.toggled.connect(lambda on, n=name: self._on_toggled(n, on))
+            tile = SeriesTile(name, kind, len(self._chars.get(name, [])))
+            tile.allToggled.connect(lambda on, n=name: self._series_clicked(n, on))
+            tile.expandToggled.connect(lambda ex, n=name: self._expand(n, ex))
             self.tiles.append(tile)
         self.grid = SeriesGrid(self.tiles)
         self.lay.addWidget(self.grid)
         self.lay.addStretch(1)
+        for name in self._names:
+            self._refresh_tile(name)
         self._update_count()
 
-    def _on_toggled(self, name: str, on: bool):
-        self._state[name] = on
+    def _make_panel(self, name: str) -> CharPanel:
+        cs = self._csel.setdefault(name, {})
+        panel = CharPanel(name, self._chars[name], cs)
+        panel.setParent(self.grid)
+        for ct in panel.tiles:
+            ct.toggled.connect(lambda on, n=name, c=ct.name: self._char_toggled(n, c, on))
+        panel.all_btn.clicked.connect(lambda _=False, n=name: self._series_clicked(n, True))
+        panel.none_btn.clicked.connect(lambda _=False, n=name: self._series_clicked(n, False))
+        return panel
+
+    def _expand(self, name: str, expanded: bool):
+        tile = self._tile(name)
+        if tile is None:
+            return
+        if expanded and tile.drawer is None:
+            tile.drawer = self._make_panel(name)
+        self.grid.relayout(force=True)
+
+    # --- changes -----------------------------------------------------------------------------------
+    def _series_clicked(self, name: str, on: bool):
+        if self._multi(name):
+            cs = self._csel.setdefault(name, {})
+            for c in self._chars[name]:
+                cs[c] = on
+            tile = self._tile(name)
+            if tile is not None and tile.drawer is not None:
+                for ct in tile.drawer.tiles:
+                    ct.set_checked_silently(on)
+        else:
+            self._sel[name] = on
+        self._refresh_tile(name)
+        self._update_count()
+
+    def _char_toggled(self, name: str, char: str, on: bool):
+        self._csel.setdefault(name, {})[char] = on
+        self._refresh_tile(name)
         self._update_count()
 
     def _set_all(self, on: bool):
-        for t in self.tiles:
-            t.setChecked(on)
+        for name in self._names:
+            self._series_clicked(name, on)
 
     def _update_count(self):
         self.count_lbl.setText(f"{len(self.selected())} of {len(self._names)} selected")
 
     def selected(self) -> list:
-        return [n for n in self._names if self._state.get(n, True)]
+        return [n for n in self._names if self._on(n)]
+
+    def _partial(self) -> list:
+        """Selected series where some characters are left out."""
+        return [n for n in self.selected() if self._multi(n) and len(self._ticked(n)) < len(self._chars[n])]
+
+    def _everything(self) -> bool:
+        return len(self.selected()) == len(self._names) and not self._partial()
 
     def nextId(self):
         return P_EXTRAS
@@ -1369,18 +1601,21 @@ class SeriesPage(ScrollPage):
     def answers(self) -> dict:
         if not self.is_needed():
             return {}
-        sel = self.selected()
-        # ALL when nothing was unticked: the installer then applies no filter at all
-        return {"SERIES": "ALL" if len(sel) == len(self._names) else "\n".join(sel)}
+        if self._everything():
+            return {"SERIES": "ALL"}                  # nothing unticked: the installer then applies no filter at all
+        partial = set(self._partial())
+        lines = [f"{n}:{'+'.join(self._ticked(n))}" if n in partial else n for n in self.selected()]
+        return {"SERIES": "\n".join(lines)}
 
     def describe(self):
         if not self.is_needed():
             return None
         sel = self.selected()
-        if len(sel) == len(self._names):
+        if self._everything():
             return f"- Series: all {len(sel)}"
         shown = ", ".join(sel[:8]) + (f" and {len(sel) - 8} more" if len(sel) > 8 else "")
-        return f"- Series: {len(sel)} of {len(self._names)} ({shown})"
+        extra = f"; characters left out in {len(self._partial())}" if self._partial() else ""
+        return f"- Series: {len(sel)} of {len(self._names)} ({shown}){extra}"
 
 
 class ExtrasPage(ScrollPage):
@@ -1749,17 +1984,22 @@ QFrame#StatusBanner, QFrame#DetectedBox {
     background: palette(base);
     color: palette(windowText);
 }
-QFrame#ActionCard, QFrame#RatioTile, QFrame#SeriesTile {
+QFrame#ActionCard, QFrame#RatioTile, QFrame#SeriesTile, QFrame#CharTile {
     border: 1px solid palette(midlight);
     border-radius: 8px;
     background: palette(base);
     color: palette(windowText);
 }
-QFrame#ActionCard:hover:!disabled, QFrame#RatioTile:hover, QFrame#SeriesTile:hover {
+QFrame#ActionCard:hover:!disabled, QFrame#RatioTile:hover, QFrame#SeriesTile:hover, QFrame#CharTile:hover {
     border: 1px solid palette(highlight);
 }
-QFrame#ActionCard[selected="true"], QFrame#RatioTile[selected="true"], QFrame#SeriesTile[selected="true"] {
+QFrame#ActionCard[selected="true"], QFrame#RatioTile[selected="true"], QFrame#SeriesTile[selected="true"], QFrame#CharTile[selected="true"] {
     border: 2px solid palette(highlight);
+}
+QFrame#CharPanel {
+    border: 1px dashed palette(mid);
+    border-radius: 8px;
+    background: palette(window);
 }
 QTextBrowser#CompletionCard {
     border: 1px solid palette(midlight);

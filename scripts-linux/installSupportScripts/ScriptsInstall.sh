@@ -23,6 +23,7 @@ if [ "$copyScripts" = true ]; then
         "./scripts-linux/AspectRatioChecker.sh" \
         "./scripts-linux/ThemeRefresher.sh" \
         "./scripts-linux/GenerateWallpaperThumbnails.sh" \
+        "./scripts-linux/LedBrightness.py" \
         "./scripts-linux/themeRefresherSupportScripts" \
         "$HOME/.config/WallpaperChanger/"
 

@@ -86,6 +86,17 @@ Once installed, the day-to-day entry point on Linux is `ThemeRefresher.sh` (foun
 
 `--full` is the most thorough option — it also restarts apps whose running instance needs to pick up the new theme, and (on Hyprland) restarts Waybar.
 
+## LED Brightness When the Screens Go Off
+
+`LedBrightness.py` (installed into `~/.config/WallpaperChanger/` alongside `ThemeRefresher.sh`) dims every OpenRGB device when the displays turn off and puts them back exactly as they were when the displays come back on.
+
+```
+./LedBrightness.py dim [percent]   # default 50; snapshots the current state first
+./LedBrightness.py restore         # reapply that snapshot
+```
+
+It is wired into hypridle's "Turn off screen" listener in [hypr-dotfiles](https://github.com/FC3243D4/hypr-dotfiles), so it runs on its own once both repos are installed. `restore` reproduces the colours `ThemeRefresher.sh --rgb` had set, rather than assuming a fixed accent colour, so the two scripts do not fight each other. OpenRGB exposes no brightness parameter in the modes most hardware uses, so dimming is done by scaling the RGB values. Needs `openrgb`; does nothing if it is not installed.
+
 ## Hyprland Layout Preservation
 
 Restarting apps to apply a new theme inevitably scatters your windows. On Hyprland, `--full` automatically saves your current window layout beforehand and restores it afterward, using `HyprLayoutPreservation.sh` (in the same support scripts folder). This happens transparently — no extra setup needed to just use `--full` as-is.

@@ -13,6 +13,11 @@ installer itself uses, and this script restarts.
 
     python3 Install-Linux-GUI.py                 # open the wizard
     python3 Install-Linux-GUI.py --bootstrap-only  # just make sure PyQt6 is installed
+    python3 Install-Linux-GUI.py --update-scripts  # start with that action already chosen
+
+The same flags Install-Linux.sh takes (--install, --update-scripts,
+--update-wallpapers, --thumbnails, --zen-hotreload) preselect the matching card
+so another installer can hand over its intent without changing what you decide.
 """
 import codecs
 import fcntl
@@ -415,6 +420,18 @@ ACTIONS = [
     ("thumbnails", "Install the thumbnail watcher", "Keeps the picker's thumbnails up to date automatically.", "--thumbnails"),
     ("zen", "Set up Zen Browser live theme reload", "Needs sudo and a download.", "--zen-hotreload"),
 ]
+
+# A caller (for example the dotfiles installer) can name the action up front with
+# the same flag the terminal installer takes. It only preselects the card: the
+# wizard still shows the page, so nothing runs before you confirm.
+ACTION_FLAGS = {(flag or "--install"): key for key, _t, _d, flag in ACTIONS}
+
+
+def requested_action(argv):
+    for arg in argv:
+        if arg in ACTION_FLAGS:
+            return ACTION_FLAGS[arg]
+    return None
 
 
 def label(text, wrap=True, bold=False, point_delta=0, align=None):
@@ -994,6 +1011,15 @@ class StartPage(ScrollPage):
         self.buttons["update_scripts"].setEnabled(installed)
         self.buttons["thumbnails"].setEnabled(installed)
         self.buttons["update_wallpapers"].setEnabled(wallpapers_installed)
+
+        requested = getattr(self.wizard(), "requested_action", None)
+        button = self.buttons.get(requested)
+        if button is not None and button.isEnabled():
+            self._action = requested
+            button.setDefault(True)
+            button.setFocus()
+            title = next(name for key, name, _d, _f in ACTIONS if key == requested)
+            self.setSubTitle("Requested action: {}. Confirm or choose another.".format(title))
 
     def action(self):
         return self._action
@@ -2014,6 +2040,7 @@ QTextBrowser#CompletionCard {
 class InstallerWizard(QWizard):
     def __init__(self):
         super().__init__()
+        self.requested_action = requested_action(sys.argv[1:])
         self.setWindowTitle("WallpaperChanger installer")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         self.setOption(QWizard.WizardOption.NoBackButtonOnLastPage, True)

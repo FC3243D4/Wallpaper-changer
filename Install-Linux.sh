@@ -209,6 +209,7 @@ cmd_update_scripts() {
         "./scripts-linux/ThemeRefresher.sh" \
         "./scripts-linux/GenerateWallpaperThumbnails.sh" \
         "./scripts-cross-platform/WallpaperGui.py" \
+        "./scripts-linux/LedBrightness.py" \
         "$HOME/.config/WallpaperChanger/"
 
     copy_with_bar "Updating theme refresher support scripts..." \

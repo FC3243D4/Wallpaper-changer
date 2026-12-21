@@ -4,7 +4,7 @@ Dim every OpenRGB device when the screens go off, restore the exact previous
 state when they come back on.
 
 Usage:
-    LedBrightness.py dim      [percent]   # default 50
+    LedBrightness.py dim      [percent]   # default 25
     LedBrightness.py restore
 
 How it works:
@@ -125,7 +125,7 @@ def restore():
 def main():
     action = (sys.argv[1] if len(sys.argv) > 1 else "").lower()
     if action == "dim":
-        percent = int(sys.argv[2]) if len(sys.argv) > 2 else 50
+        percent = int(sys.argv[2]) if len(sys.argv) > 2 else 25
         return dim(percent)
     if action == "restore":
         return restore()
